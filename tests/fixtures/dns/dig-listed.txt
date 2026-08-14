@@ -1,0 +1,3 @@
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 100
+;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+2.0.0.127.example.test. 60 IN A 127.0.0.2

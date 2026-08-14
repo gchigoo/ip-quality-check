@@ -1,0 +1,14 @@
+fl=123f45
+h=www.cloudflare.com
+ip=203.0.113.109
+ts=1785465600.000
+visit_scheme=https
+uag=test-agent
+colo=LAX
+sliver=none
+http=http/2
+loc=US
+tls=TLSv1.3
+warp=off
+gateway=off
+rbi=off

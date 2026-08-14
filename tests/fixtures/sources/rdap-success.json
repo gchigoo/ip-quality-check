@@ -1,0 +1,1 @@
+{"rdapConformance":["rdap_level_0"],"objectClassName":"ip network","handle":"NET-203-0-113-0-1","startAddress":"203.0.113.0","endAddress":"203.0.113.255","ipVersion":"v4","name":"EXAMPLE-NET","type":"DIRECT ALLOCATION","country":"US","port43":"whois.arin.net","entities":[{"handle":"EX-9","roles":["registrant"],"vcardArray":["vcard",[["fn",{},"text","Example Transit"]]]}]}

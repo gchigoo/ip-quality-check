@@ -1,0 +1,19 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test tools
+        run: sudo apt-get update && sudo apt-get install -y jq dnsutils
+      - name: Syntax check
+        run: bash -n ip-quality.sh tests/test-ip-quality.sh tests/run-fixture-tests.sh
+      - name: Fixture tests
+        run: bash tests/run-fixture-tests.sh

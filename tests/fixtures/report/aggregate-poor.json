@@ -1,0 +1,19 @@
+{
+  "meta":{"version":"0.1.0"},
+  "network":{"ipv4":"198.51.100.9","ipv6":null},
+  "sources":{"consistency":{"asn_consistent":true,"country_consistent":true},"proxycheck":{"status":"ok","detections":{"hosting":true,"proxy":true,"vpn":false,"tor":true,"compromised":false,"scraper":false,"anonymous":true,"risk":100,"confidence":98}},"tor_project":{"status":"ok","is_tor_exit":true}},
+  "reputation":{"dnsbl_score":{"score":7,"listed_count":2,"unknown_count":0,"reasons":["CSS","SpamCop"]},"ptr":{"status":"none","forward_confirmed":false}},
+  "dnsbl":[
+    {"name":"SBL","operator":"Spamhaus","zone":"zen.spamhaus.org","status":"clean","weight":5,"codes":[],"reason":null},
+    {"name":"CSS","operator":"Spamhaus","zone":"zen.spamhaus.org","status":"listed","weight":4,"codes":["127.0.0.3"],"reason":"listed by Spamhaus CSS"},
+    {"name":"XBL","operator":"Spamhaus","zone":"zen.spamhaus.org","status":"clean","weight":4,"codes":[],"reason":null},
+    {"name":"GBUdb Truncate","operator":"GBUdb","zone":"truncate.gbudb.net","status":"clean","weight":5,"codes":[],"reason":null},
+    {"name":"Mailspike","operator":"Mailspike","zone":"z.mailspike.net","status":"clean","weight":4,"codes":[],"reason":null},
+    {"name":"SpamCop","operator":"SpamCop","zone":"bl.spamcop.net","status":"listed","weight":3,"codes":["127.0.0.2"],"reason":"listed by SpamCop"},
+    {"name":"PSBL","operator":"PSBL","zone":"psbl.surriel.com","status":"clean","weight":2,"codes":[],"reason":null},
+    {"name":"blocklist.de","operator":"blocklist.de","zone":"bl.blocklist.de","status":"clean","weight":1,"codes":[],"reason":null}
+  ],
+  "mail":{"status":"blocked_or_unreachable"},
+  "streaming":{},
+  "ai":{}
+}
