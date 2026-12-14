@@ -46,8 +46,11 @@ Read the script before piping it to a shell. The remote run creates only a tempo
 git clone https://github.com/gchigoo/ip-quality-check.git
 cd ip-quality-check
 bash ip-quality.sh
+bash ip-quality.sh --full-ip
+bash ip-quality.sh -x socks5h://127.0.0.1:1080
 bash ip-quality.sh --json
 bash ip-quality.sh --no-color
+bash ip-quality.sh --no-neighbors
 bash ip-quality.sh --help
 ```
 
@@ -66,13 +69,14 @@ On Debian/Ubuntu: `sudo apt-get install -y curl jq dnsutils`.
 
 ## What the report contains
 
-1. **Network / ownership** — IPv4, IPv6 (or unavailable), ASN, prefix, organization, country, and whether sources agree.
+1. **Network / ownership** — IPv4, IPv6 (or unavailable), ASN, prefix, organization (case-insensitive agreement), country, and whether sources agree. Text reports mask IPs/prefixes by default for safer screenshots; pass `-f` / `--full-ip` to print full addresses (`--json` always keeps unmasked data). Pass `-x` / `--proxy URL` (`http`, `https`, `socks4`, `socks4a`, `socks5`, `socks5h`) to inspect a proxy exit.
 2. **Risk attributes** — hosting, proxy, VPN, Tor, compromised, anonymous, proxycheck score, official Tor exit list.
 3. **PTR and DNSBL** — forward-confirmed PTR when possible; eight DNSBL datasets (Spamhaus SBL/CSS/XBL via ZEN, GBUdb Truncate, Mailspike, SpamCop, PSBL, blocklist.de). Unknown lists are not treated as clean.
-4. **Mail** — one safe handshake to `smtp.freesmtpservers.com:25` (banner / EHLO / QUIT only). No mail is sent.
-5. **Streaming** — Netflix and YouTube anonymous flow. YouTube falls back to official oembed when the watch page lacks strong markers, while an explicit anti-bot `LOGIN_REQUIRED` check is preserved as `reachable_only`.
+4. **Mail** — one safe handshake to `smtp.freesmtpservers.com:25` (banner / EHLO / QUIT only, default 7s timeout via `SMTP_TIMEOUT`, automatically skipped in `--proxy` mode). No mail is sent.
+5. **Streaming** — Netflix (anonymous flow, full catalog vs originals-only, detected region) and YouTube (watch playability with anti-bot `LOGIN_REQUIRED` preserved as `reachable_only`, detected region including `CN`, and Premium availability).
 6. **AI** — ChatGPT, Gemini, Grok, Claude. Status is `normal_flow`, `region_blocked`, `risk_blocked`, `reachable_only`, or `failed`.
-7. **Summary** — good / average / poor, with reasons. Hosting-only and blocked SMTP do not by themselves make the grade poor.
+7. **Subnet neighbors (`/24`)** — scans the already-downloaded official Tor exit list across the entire `/24` (excluding self) and samples 12 neighbors in the same `/24` (4 adjacent `±1/±2` + 8 stratified across `/24`, configurable via `NEIGHBOR_SAMPLE_SIZE`, or skip with `--no-neighbors`) against healthy DNSBL zones. Reports `clean`, `noisy`, `bad`, `unknown`, or `skipped` without changing your own IP's summary grade.
+8. **Summary** — good / average / poor, with reasons and limitations (including bad/noisy neighbor advisories). Hosting-only and blocked SMTP do not by themselves make the grade poor.
 
 Anonymous checks only tell you whether the official entry accepted this IP and region. They do **not** prove login, playback catalog, registration, payment, or model chat.
 
@@ -80,7 +84,7 @@ Anonymous checks only tell you whether the official entry accepted this IP and r
 
 `--json` prints one compact object to stdout. Diagnostics go to stderr. Top-level keys:
 
-`meta`, `network`, `sources`, `reputation`, `dnsbl`, `mail`, `streaming`, `ai`, `summary`
+`meta`, `network`, `sources`, `reputation`, `dnsbl`, `mail`, `streaming`, `ai`, `neighbors`, `summary`
 
 ## Safety
 

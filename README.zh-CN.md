@@ -46,8 +46,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/gchigoo/ip-quality-check/mai
 git clone https://github.com/gchigoo/ip-quality-check.git
 cd ip-quality-check
 bash ip-quality.sh
+bash ip-quality.sh --full-ip
+bash ip-quality.sh -x socks5h://127.0.0.1:1080
 bash ip-quality.sh --json
 bash ip-quality.sh --no-color
+bash ip-quality.sh --no-neighbors
 bash ip-quality.sh --help
 ```
 
@@ -66,13 +69,14 @@ Debian/Ubuntu：`sudo apt-get install -y curl jq dnsutils`。
 
 ## 报告里有什么
 
-1. **网络与归属** — IPv4、IPv6（或不可用）、ASN、前缀、组织、国家，以及各源是否一致。
+1. **网络与归属** — IPv4、IPv6（或不可用）、ASN、前缀、组织（忽略大小写比对一致性）、国家，以及各源是否一致。文本报告默认脱敏显示 IP 与网段方便截图分享，传入 `-f` / `--full-ip` 可显示完整地址（`--json` 始终保留完整数据）；传入 `-x` / `--proxy URL`（支持 `http`/`https`/`socks4`/`socks4a`/`socks5`/`socks5h`）可检测代理出口。
 2. **风险属性** — 托管、代理、VPN、Tor、受控、匿名、proxycheck 分数、Tor Project 官方出口列表。
 3. **PTR 与 DNSBL** — 能做正向确认就做；8 个 DNSBL 数据集（Spamhaus SBL/CSS/XBL 走 ZEN，以及 GBUdb Truncate、Mailspike、SpamCop、PSBL、blocklist.de）。未知不当成干净。
-4. **邮件** — 只对 `smtp.freesmtpservers.com:25` 做一次 banner / EHLO / QUIT。不发信。
-5. **流媒体** — Netflix、YouTube 的匿名流程。YouTube watch 页缺少强特征时回退官方 oembed；若 watch 页明确返回防机器人 `LOGIN_REQUIRED`，则保留为 `reachable_only`。
+4. **邮件** — 只对 `smtp.freesmtpservers.com:25` 做一次 banner / EHLO / QUIT（默认 7 秒超时，可通过 `SMTP_TIMEOUT` 调整；代理模式下自动跳过本地直连探测）。不发信。
+5. **流媒体** — Netflix（匿名流程、全片库 vs 仅自制剧、地区识别）与 YouTube（watch 播放状态并保留防机器人 `LOGIN_REQUIRED` 为 `reachable_only`、地区识别含疑似送中 `CN`、Premium 可用性）。
 6. **AI** — ChatGPT、Gemini、Grok、Claude。状态为 `normal_flow`、`region_blocked`、`risk_blocked`、`reachable_only` 或 `failed`。
-7. **综合结论** — 良好 / 一般 / 较差，并给出理由。仅 Hosting、仅 25 端口被墙，不会单独打成较差。
+7. **同段邻居质量（`/24`）** — 复用已下载的 Tor 官方出口列表对同 `/24` 做全段扫描（不含本机），并对同 `/24` 内 12 个邻居（4 个相邻 `±1/±2` + 8 个同段均匀抽样，可通过 `NEIGHBOR_SAMPLE_SIZE` 调整或用 `--no-neighbors` 跳过）在健康 DNSBL 区域上抽样检测，独立输出 `clean` / `noisy` / `bad` / `unknown` / `skipped` 与异常邻居明细，不改变本机 IP 的综合评级。
+8. **综合结论** — 良好 / 一般 / 较差，并给出理由与限制（含同段坏邻居连坐风险提醒）。仅 Hosting、仅 25 端口被墙，不会单独打成较差。
 
 匿名检测只说明官方入口是否接受这个 IP 和地区，**不能**证明登录、片库、注册、支付或对话可用。
 
@@ -80,7 +84,7 @@ Debian/Ubuntu：`sudo apt-get install -y curl jq dnsutils`。
 
 `--json` 向标准输出打印一个紧凑对象，诊断信息走标准错误。顶层键：
 
-`meta`、`network`、`sources`、`reputation`、`dnsbl`、`mail`、`streaming`、`ai`、`summary`
+`meta`、`network`、`sources`、`reputation`、`dnsbl`、`mail`、`streaming`、`ai`、`neighbors`、`summary`
 
 ## 安全
 

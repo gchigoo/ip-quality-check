@@ -9,6 +9,9 @@ set -u
 SCRIPT_VERSION='0.1.0'
 OUTPUT_MODE='text'
 COLOR_MODE='auto'
+NEIGHBORS_MODE='auto'
+FULL_IP=0
+PROXY_URL=''
 RUN_DIR=''
 CANCEL_REQUESTED=0
 CANCEL_STATUS=0
@@ -29,6 +32,10 @@ HTTP_MAX_BODY_BYTES_CEILING=16777216
 SERVICE_HTTP_MAX_BODY_BYTES_DEFAULT=8388608
 RUN_MAX_SECONDS_DEFAULT=90
 RUN_MAX_SECONDS_CEILING=300
+SMTP_TIMEOUT_DEFAULT=7
+SMTP_TIMEOUT_CEILING=20
+NEIGHBOR_SAMPLE_SIZE_DEFAULT=12
+NEIGHBOR_SAMPLE_SIZE_CEILING=32
 HTTP_CONNECT_TIMEOUT=${HTTP_CONNECT_TIMEOUT:-$HTTP_CONNECT_TIMEOUT_DEFAULT}
 HTTP_MAX_TIME=${HTTP_MAX_TIME:-$HTTP_MAX_TIME_DEFAULT}
 HTTP_MAX_REDIRECTS=${HTTP_MAX_REDIRECTS:-$HTTP_MAX_REDIRECTS_DEFAULT}
@@ -36,26 +43,72 @@ HTTP_RETRIES=${HTTP_RETRIES:-$HTTP_RETRIES_DEFAULT}
 HTTP_MAX_BODY_BYTES=${HTTP_MAX_BODY_BYTES:-$HTTP_MAX_BODY_BYTES_DEFAULT}
 DNS_WAIT_TIMEOUT=${DNS_WAIT_TIMEOUT:-3}
 DNS_TRIES=${DNS_TRIES:-1}
+SMTP_TIMEOUT=${SMTP_TIMEOUT:-$SMTP_TIMEOUT_DEFAULT}
+NEIGHBOR_SAMPLE_SIZE=${NEIGHBOR_SAMPLE_SIZE:-$NEIGHBOR_SAMPLE_SIZE_DEFAULT}
 USER_AGENT='ip-quality-check/0.1 (+https://github.com/gchigoo/ip-quality-check)'
 SERVICE_USER_AGENT='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 HTTP_BROWSER_PROFILE=${HTTP_BROWSER_PROFILE:-0}
 
 usage() {
   cat <<'EOF'
-Usage: bash ip-quality.sh [--json] [--no-color] [--help]
+Usage: bash ip-quality.sh [--json] [--no-color] [--no-neighbors] [-f|--full-ip] [-x|--proxy URL] [--help]
 
-  --json       仅输出合法 JSON
-  --no-color   禁用 ANSI 颜色
-  --help       显示帮助
+  --json              仅输出合法 JSON（保留完整 IP）
+  --no-color          禁用 ANSI 颜色
+  --no-neighbors      跳过同 /24 邻居 IP 质量抽样检测
+  -f, --full-ip       文本报告显示完整 IP（默认脱敏显示）
+  -x, --proxy URL     通过 HTTP/HTTPS/SOCKS 代理检测出口质量（自动跳过本地 SMTP 25）
+  -h, --help          显示帮助
 EOF
 }
 
+validate_proxy_url() {
+  local value rest authority
+  value=${1:-}
+  [ -n "$value" ] || return 1
+  if printf '%s' "$value" | LC_ALL=C grep -q '[[:cntrl:][:space:]]'; then
+    return 1
+  fi
+  case "$value" in
+    http://*|https://*|socks4://*|socks4a://*|socks5://*|socks5h://*)
+      rest=${value#*://}
+      ;;
+    *) return 1 ;;
+  esac
+  authority=${rest%%/*}
+  [ -n "$authority" ] || return 1
+  return 0
+}
+
 parse_args() {
+  local proxy_arg
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --json) OUTPUT_MODE='json' ;;
       --no-color) COLOR_MODE='never' ;;
-      --help) usage; return 10 ;;
+      --no-neighbors) NEIGHBORS_MODE='off' ;;
+      -f|--full-ip) FULL_IP=1 ;;
+      -x|--proxy)
+        shift
+        [ "$#" -gt 0 ] || { printf '缺少代理地址参数: -x/--proxy\n' >&2; usage >&2; return 2; }
+        proxy_arg=$1
+        if ! validate_proxy_url "$proxy_arg"; then
+          printf '无效代理地址（仅支持 http/https/socks4/socks4a/socks5/socks5h URL）: %s\n' "$proxy_arg" >&2
+          usage >&2
+          return 2
+        fi
+        PROXY_URL=$proxy_arg
+        ;;
+      --proxy=*)
+        proxy_arg=${1#--proxy=}
+        if ! validate_proxy_url "$proxy_arg"; then
+          printf '无效代理地址（仅支持 http/https/socks4/socks4a/socks5/socks5h URL）: %s\n' "$proxy_arg" >&2
+          usage >&2
+          return 2
+        fi
+        PROXY_URL=$proxy_arg
+        ;;
+      -h|--help) usage; return 10 ;;
       *) printf '未知参数: %s\n' "$1" >&2; usage >&2; return 2 ;;
     esac
     shift
@@ -487,6 +540,7 @@ http_capture() {
   local ip_flag connect_timeout max_time max_redirects retries body_limit probe_limit
   local attempt body_writer_pid curl_status wait_status body_status body_writer_status body_bytes curl_error transport_error
   local meta_line tab_char meta_rest http_code final_url content_type
+  local curl_args
   name=$1 url=$2 ip_version=${3:-4}
   [ -n "${RUN_DIR:-}" ] || {
     json_error 'http' 'error' 'runtime is not initialized'
@@ -590,24 +644,29 @@ http_capture() {
 
     # Retries are managed per-attempt in http_capture with --retry 0 so a
     # transient error body is never concatenated onto the retried response FIFO.
-    if [ "${HTTP_BROWSER_PROFILE:-0}" = '1' ]; then
-      curl "$ip_flag" -sS -L --compressed \
-        --connect-timeout "$connect_timeout" --max-time "$max_time" \
-        --max-redirs "$max_redirects" --retry 0 \
-        -A "$USER_AGENT" \
-        -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7' \
-        -H 'Accept-Language: en-US,en;q=0.9' \
-        -H 'Upgrade-Insecure-Requests: 1' \
-        -D "$headers" -o "$pipe_file" \
-        -w '%{http_code}\t%{url_effective}\t%{content_type}\n' "$url" > "$meta" 2> "$stderr_file" 9>&-
+    if [ -n "${PROXY_URL:-}" ]; then
+      curl_args=(--proxy "$PROXY_URL")
     else
-      curl "$ip_flag" -sS -L --compressed \
-        --connect-timeout "$connect_timeout" --max-time "$max_time" \
-        --max-redirs "$max_redirects" --retry 0 \
-        -A "$USER_AGENT" -H 'Accept-Language: en-US,en;q=0.5' \
-        -D "$headers" -o "$pipe_file" \
-        -w '%{http_code}\t%{url_effective}\t%{content_type}\n' "$url" > "$meta" 2> "$stderr_file" 9>&-
+      curl_args=("$ip_flag")
     fi
+    curl_args+=(
+      -sS -L --compressed
+      --connect-timeout "$connect_timeout" --max-time "$max_time"
+      --max-redirs "$max_redirects" --retry 0
+      -A "$USER_AGENT"
+    )
+    if [ "${HTTP_BROWSER_PROFILE:-0}" = '1' ]; then
+      curl_args+=(
+        -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7'
+        -H 'Accept-Language: en-US,en;q=0.9'
+        -H 'Upgrade-Insecure-Requests: 1'
+      )
+    else
+      curl_args+=(-H 'Accept-Language: en-US,en;q=0.5')
+    fi
+    curl "${curl_args[@]}" \
+      -D "$headers" -o "$pipe_file" \
+      -w '%{http_code}\t%{url_effective}\t%{content_type}\n' "$url" > "$meta" 2> "$stderr_file" 9>&-
     curl_status=$?
     exec 9>&-
     wait "$body_writer_pid" 2>/dev/null
@@ -677,6 +736,10 @@ service_temp_dir() {
   base_dir=${RUN_DIR:-${TMPDIR:-/tmp}}
   [ -d "$base_dir" ] || base_dir=${TMPDIR:-/tmp}
   mktemp -d "$base_dir/ip-quality-svc.XXXXXX"
+}
+
+dir_exists() {
+  [ -n "${1:-}" ] && [ -d "$1" ]
 }
 
 service_url_host() {
@@ -1056,8 +1119,93 @@ $raw
 EOF
 }
 
+extract_netflix_region() {
+  local headers_file body_file region
+  headers_file=$1
+  body_file=$2
+  region=''
+  if [ -r "$headers_file" ]; then
+    region=$(LC_ALL=C awk '
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        lower = tolower(line)
+        if (lower ~ /^[[:space:]]*x-originating-url[[:space:]]*:/) {
+          sub(/^[[:space:]]*x-originating-url[[:space:]]*:[[:space:]]*/, "", lower)
+          if (match(lower, /^https?:\/\/www\.netflix\.com\/[a-z][a-z](-[a-z][a-z])?(\/|$)/)) {
+            rest = substr(lower, index(lower, "netflix.com/") + 12)
+            code = toupper(substr(rest, 1, 2))
+            if (code ~ /^[A-Z][A-Z]$/) found = code
+          }
+        }
+      }
+      END { if (found != "") print found }
+    ' "$headers_file" 2>/dev/null)
+  fi
+  if [ -z "$region" ] && [ -r "$body_file" ]; then
+    region=$(LC_ALL=C awk '
+      found == "" && match($0, /"(requestCountry|currentCountry|country|countryCode)"[[:space:]]*:[[:space:]]*"[A-Z][A-Z]"/) {
+        seg = substr($0, RSTART, RLENGTH)
+        found = substr(seg, length(seg) - 2, 2)
+      }
+      END { if (found != "") print found }
+    ' "$body_file" 2>/dev/null)
+  fi
+  if [ -z "$region" ] && [ -r "$headers_file" ]; then
+    region=$(LC_ALL=C awk '
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        lower = tolower(line)
+        if (lower ~ /^[[:space:]]*x-originating-url[[:space:]]*:/) {
+          sub(/^[[:space:]]*x-originating-url[[:space:]]*:[[:space:]]*/, "", lower)
+          if (lower ~ /^https?:\/\/www\.netflix\.com\/($|title\/|browse|login|signup)/) {
+            found = "US"
+          }
+        }
+      }
+      END { if (found != "") print found }
+    ' "$headers_file" 2>/dev/null)
+  fi
+  case "$region" in
+    [A-Z][A-Z]) printf '%s\n' "$region" ;;
+  esac
+}
+
+extract_youtube_region() {
+  local body_file region
+  body_file=$1
+  region=''
+  if [ -r "$body_file" ]; then
+    region=$(LC_ALL=C awk '
+      {
+        if (primary == "" && match($0, /"INNERTUBE_CONTEXT_GL"[[:space:]]*:[[:space:]]*"[A-Z][A-Z]"/)) {
+          seg = substr($0, RSTART, RLENGTH)
+          primary = substr(seg, length(seg) - 2, 2)
+        }
+        if (secondary == "" && match($0, /"contentRegion"[[:space:]]*:[[:space:]]*"[A-Z][A-Z]"/)) {
+          seg = substr($0, RSTART, RLENGTH)
+          secondary = substr(seg, length(seg) - 2, 2)
+        }
+        if (tertiary == "" && match($0, /"GL"[[:space:]]*:[[:space:]]*"[A-Z][A-Z]"/)) {
+          seg = substr($0, RSTART, RLENGTH)
+          tertiary = substr(seg, length(seg) - 2, 2)
+        }
+      }
+      END {
+        if (primary != "") print primary
+        else if (secondary != "") print secondary
+        else if (tertiary != "") print tertiary
+      }
+    ' "$body_file" 2>/dev/null)
+  fi
+  case "$region" in
+    [A-Z][A-Z]) printf '%s\n' "$region" ;;
+  esac
+}
+
 classify_service_response() {
-  local service_name curl_status http_code final_url headers_file body_file canonical_curl_status safe_final_url youtube_playability
+  local service_name curl_status http_code final_url headers_file body_file canonical_curl_status safe_final_url youtube_playability url_path
   service_name=${1:-unknown}
   curl_status=${2:-}
   http_code=${3:-000}
@@ -1171,10 +1319,26 @@ classify_service_response() {
     return 0
   fi
 
+  url_path=$(service_url_path "$safe_final_url" 2>/dev/null) || url_path=''
+
   case "$http_code" in
     2??)
       case "$service_name" in
         netflix)
+          case "$url_path" in
+            /title/70143836|/*/title/70143836|/title/81280792|/*/title/81280792)
+              if { file_contains_ci "$body_file" 'Oh no!' && file_contains_ci "$body_file" 'available to watch in your country'; } ||
+                 file_contains_ci "$body_file" 'title currently isn'; then
+                service_classification_result "$service_name" reachable_only "$http_code" "$final_url" 'Netflix non-original title unavailable in this region'
+                return 0
+              fi
+              if { file_contains_ci "$body_file" 'Breaking Bad' || file_contains_ci "$body_file" 'Ninjago' || file_contains_ci "$body_file" 'Join Now'; } &&
+                 file_contains_ci "$body_file" 'Netflix'; then
+                service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'Netflix non-original title is available'
+                return 0
+              fi
+              ;;
+          esac
           if file_contains_ci "$body_file" 'Unlimited movies' ||
              { file_contains_ci "$body_file" 'Watch Test Patterns' && file_phrase_count_at_least "$body_file" 'Test Patterns' 2; }; then
             service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Netflix anonymous-flow markers'
@@ -1182,6 +1346,19 @@ classify_service_response() {
           fi
           ;;
         youtube)
+          case "$url_path" in
+            /premium|/premium/*)
+              if file_contains_ci "$body_file" 'Premium is not available in your country'; then
+                service_classification_result "$service_name" region_blocked "$http_code" "$final_url" 'YouTube Premium is not available in this country'
+                return 0
+              fi
+              if file_contains_ci "$body_file" 'YouTube Premium' &&
+                 { file_contains_ci "$body_file" 'Try ' || file_contains_ci "$body_file" 'Get YouTube Premium' || file_contains_ci "$body_file" 'All YouTube' || file_contains_ci "$body_file" 'INNERTUBE_CONTEXT_GL'; }; then
+                service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'YouTube Premium entry is available'
+                return 0
+              fi
+              ;;
+          esac
           if youtube_oembed_is_available "$body_file"; then
             service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'YouTube oembed metadata is available'
             return 0
@@ -1231,13 +1408,24 @@ classify_service_response() {
 
   case "$http_code" in
     5??) service_classification_result "$service_name" failed "$http_code" "$final_url" "HTTP $http_code server error" ;;
+    404)
+      if [ "$service_name" = 'netflix' ]; then
+        case "$url_path" in
+          /title/70143836|/*/title/70143836|/title/81280792|/*/title/81280792)
+            service_classification_result "$service_name" reachable_only "$http_code" "$final_url" 'Netflix non-original title unavailable in this region'
+            return 0
+            ;;
+        esac
+      fi
+      service_classification_result "$service_name" reachable_only "$http_code" "$final_url" "HTTP $http_code reached service without strong markers"
+      ;;
     403) service_classification_result "$service_name" reachable_only "$http_code" "$final_url" '403 without explicit regional or challenge signal' ;;
     *) service_classification_result "$service_name" reachable_only "$http_code" "$final_url" "HTTP $http_code reached service without strong markers" ;;
   esac
 }
 
 check_service() {
-  local service_name url capture_name meta_json curl_status http_code final_url headers_file body_file classification_result
+  local service_name url capture_name meta_json curl_status http_code final_url headers_file body_file classification_result extracted_region
   local saved_http_max_body_bytes service_body_limit saved_user_agent saved_browser_profile
   service_name=${1:-unknown}
   url=${2:-}
@@ -1248,6 +1436,10 @@ check_service() {
         capture_name='service_netflix_home'
       elif [ "$url" = 'https://www.netflix.com/title/80018499' ]; then
         capture_name='service_netflix_test_patterns'
+      elif [ "$url" = 'https://www.netflix.com/title/70143836' ]; then
+        capture_name='service_netflix_title_bb'
+      elif [ "$url" = 'https://www.netflix.com/title/81280792' ]; then
+        capture_name='service_netflix_title_ninjago'
       fi
       ;;
     youtube)
@@ -1255,6 +1447,8 @@ check_service() {
         capture_name='service_youtube_test_video'
       elif [ "$url" = 'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=M7lc1UVf-VE&format=json' ]; then
         capture_name='service_youtube_oembed'
+      elif [ "$url" = 'https://www.youtube.com/premium?hl=en' ]; then
+        capture_name='service_youtube_premium'
       fi
       ;;
     chatgpt)
@@ -1319,6 +1513,16 @@ check_service() {
   final_url=$(printf '%s' "$meta_json" | jq -r '.final_url')
   headers_file=$(printf '%s' "$meta_json" | jq -r '.headers_file')
   body_file=$(printf '%s' "$meta_json" | jq -r '.body_file')
+  if dir_exists "${SERVICE_META_DIR:-}"; then
+    extracted_region=''
+    case "$service_name" in
+      netflix) extracted_region=$(extract_netflix_region "$headers_file" "$body_file") ;;
+      youtube) extracted_region=$(extract_youtube_region "$body_file") ;;
+    esac
+    if [ -n "$extracted_region" ]; then
+      printf '%s\n' "$extracted_region" > "$SERVICE_META_DIR/$capture_name.region" 2>/dev/null || true
+    fi
+  fi
   classification_result=$(classify_service_response "$service_name" "$curl_status" "$http_code" "$final_url" "$headers_file" "$body_file")
   normalize_service_result "$service_name" "$classification_result"
 }
@@ -1388,39 +1592,148 @@ select_service_fallback_result() {
   esac
 }
 
+read_service_region_meta() {
+  local meta_dir name candidate value
+  meta_dir=$1
+  shift
+  dir_exists "$meta_dir" || return 0
+  for name in "$@"; do
+    candidate="$meta_dir/$name.region"
+    if [ -s "$candidate" ]; then
+      value=$(sed -n '1p' "$candidate" 2>/dev/null)
+      case "$value" in
+        [A-Z][A-Z]) printf '%s\n' "$value"; return 0 ;;
+      esac
+    fi
+  done
+}
+
+collect_netflix_streaming() {
+  local meta_dir netflix netflix_status netflix_fallback original_proved catalog_access
+  local nonorig1 nonorig1_status nonorig1_reason nonorig2 nonorig2_status nonorig2_reason orig_probe orig_status netflix_region
+  meta_dir=${1:-}
+  original_proved=0
+  catalog_access=''
+  netflix=$(SERVICE_META_DIR=$meta_dir check_service netflix 'https://www.netflix.com/')
+  netflix=$(normalize_service_result netflix "$netflix")
+  netflix_status=$(service_result_status netflix "$netflix")
+  case "$netflix_status" in
+    reachable_only|failed)
+      netflix_fallback=$(SERVICE_META_DIR=$meta_dir check_service netflix 'https://www.netflix.com/title/80018499')
+      netflix_fallback=$(normalize_service_result netflix "$netflix_fallback")
+      if [ "$(service_result_status netflix "$netflix_fallback")" = 'normal_flow' ]; then
+        original_proved=1
+      fi
+      netflix=$(select_service_fallback_result netflix "$netflix" "$netflix_fallback")
+      netflix_status=$(service_result_status netflix "$netflix")
+      ;;
+  esac
+  if [ "$netflix_status" = 'region_blocked' ]; then
+    catalog_access='none'
+  elif [ "$netflix_status" = 'normal_flow' ]; then
+    nonorig1=$(SERVICE_META_DIR=$meta_dir check_service netflix 'https://www.netflix.com/title/70143836')
+    nonorig1=$(normalize_service_result netflix "$nonorig1")
+    nonorig1_status=$(service_result_status netflix "$nonorig1")
+    nonorig1_reason=$(printf '%s' "$nonorig1" | jq -r '.reason // empty' 2>/dev/null)
+    if [ "$nonorig1_status" = 'normal_flow' ]; then
+      catalog_access='full'
+    else
+      nonorig2=$(SERVICE_META_DIR=$meta_dir check_service netflix 'https://www.netflix.com/title/81280792')
+      nonorig2=$(normalize_service_result netflix "$nonorig2")
+      nonorig2_status=$(service_result_status netflix "$nonorig2")
+      nonorig2_reason=$(printf '%s' "$nonorig2" | jq -r '.reason // empty' 2>/dev/null)
+      if [ "$nonorig2_status" = 'normal_flow' ]; then
+        catalog_access='full'
+      elif [ "$nonorig1_reason" = 'Netflix non-original title unavailable in this region' ] ||
+           [ "$nonorig2_reason" = 'Netflix non-original title unavailable in this region' ]; then
+        if [ "$original_proved" -eq 0 ]; then
+          orig_probe=$(SERVICE_META_DIR=$meta_dir check_service netflix 'https://www.netflix.com/title/80018499')
+          orig_probe=$(normalize_service_result netflix "$orig_probe")
+          orig_status=$(service_result_status netflix "$orig_probe")
+          [ "$orig_status" = 'normal_flow' ] && original_proved=1
+        fi
+        [ "$original_proved" -eq 1 ] && catalog_access='originals_only'
+      fi
+    fi
+  fi
+  netflix_region=$(read_service_region_meta "$meta_dir" service_netflix_title_bb service_netflix_title_ninjago service_netflix_test_patterns service_netflix_home)
+  printf '%s' "$netflix" | jq -c \
+    --arg region "$netflix_region" \
+    --arg catalog "$catalog_access" \
+    '. + {region:(if $region == "" then null else $region end),catalog_access:(if $catalog == "" then null else $catalog end)}'
+}
+
+collect_youtube_streaming() {
+  local meta_dir youtube youtube_status youtube_reason youtube_fallback yt_prem yt_prem_status youtube_premium youtube_region
+  meta_dir=${1:-}
+  youtube_premium='null'
+  youtube=$(SERVICE_META_DIR=$meta_dir check_service youtube 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en')
+  youtube=$(normalize_service_result youtube "$youtube")
+  youtube_status=$(service_result_status youtube "$youtube")
+  youtube_reason=$(printf '%s' "$youtube" | jq -r '.reason // empty' 2>/dev/null)
+  case "$youtube_status" in
+    reachable_only|failed)
+      if [ "$youtube_reason" != 'YouTube requires sign-in to confirm this is not a bot' ]; then
+        youtube_fallback=$(SERVICE_META_DIR=$meta_dir check_service youtube 'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=M7lc1UVf-VE&format=json')
+        youtube_fallback=$(normalize_service_result youtube "$youtube_fallback")
+        youtube=$(select_service_fallback_result youtube "$youtube" "$youtube_fallback")
+        youtube_status=$(service_result_status youtube "$youtube")
+      fi
+      ;;
+  esac
+  case "$youtube_status" in
+    normal_flow|reachable_only)
+      yt_prem=$(SERVICE_META_DIR=$meta_dir check_service youtube 'https://www.youtube.com/premium?hl=en')
+      yt_prem=$(normalize_service_result youtube "$yt_prem")
+      yt_prem_status=$(service_result_status youtube "$yt_prem")
+      case "$yt_prem_status" in
+        normal_flow) youtube_premium='true' ;;
+        region_blocked) youtube_premium='false' ;;
+      esac
+      ;;
+  esac
+  youtube_region=$(read_service_region_meta "$meta_dir" service_youtube_test_video service_youtube_premium)
+  printf '%s' "$youtube" | jq -c \
+    --arg region "$youtube_region" \
+    --argjson premium "$youtube_premium" \
+    '. + {region:(if $region == "" then null else $region end),premium_available:$premium}'
+}
+
+normalize_streaming_entry() {
+  local expected_service raw_result core_result
+  expected_service=$1
+  raw_result=$2
+  if ! json_text_is_single_object "$raw_result"; then
+    service_failed_result "$expected_service" 000 '' 'invalid service result'
+    return 0
+  fi
+  core_result=$(printf '%s' "$raw_result" | jq -c '{service,status,http_code,final_url,reason}' 2>/dev/null) || core_result=''
+  core_result=$(normalize_service_result "$expected_service" "$core_result")
+  if [ "$expected_service" = 'netflix' ]; then
+    printf '%s' "$raw_result" | jq -c --argjson core "$core_result" '
+      $core + {
+        region:(if (.region | type) == "string" and (.region | test("^[A-Z]{2}$")) then .region else null end),
+        catalog_access:(if .catalog_access == "full" or .catalog_access == "originals_only" or .catalog_access == "none" then .catalog_access else null end)
+      }'
+  else
+    printf '%s' "$raw_result" | jq -c --argjson core "$core_result" '
+      $core + {
+        region:(if (.region | type) == "string" and (.region | test("^[A-Z]{2}$")) then .region else null end),
+        premium_available:(if (.premium_available | type) == "boolean" then .premium_available else null end)
+      }'
+  fi
+}
+
 check_streaming_services() {
-  local svc_dir netflix youtube netflix_pid youtube_pid netflix_status netflix_fallback youtube_status youtube_reason youtube_fallback
+  local svc_dir netflix youtube netflix_pid youtube_pid
   svc_dir=$(service_temp_dir) || svc_dir=''
   if [ -n "$svc_dir" ]; then
     (
-      netflix=$(check_service netflix 'https://www.netflix.com/')
-      netflix=$(normalize_service_result netflix "$netflix")
-      netflix_status=$(service_result_status netflix "$netflix")
-      case "$netflix_status" in
-        reachable_only|failed)
-          netflix_fallback=$(check_service netflix 'https://www.netflix.com/title/80018499')
-          netflix_fallback=$(normalize_service_result netflix "$netflix_fallback")
-          netflix=$(select_service_fallback_result netflix "$netflix" "$netflix_fallback")
-          ;;
-      esac
-      printf '%s\n' "$netflix" > "$svc_dir/netflix.json"
+      collect_netflix_streaming "$svc_dir" > "$svc_dir/netflix.json"
     ) &
     netflix_pid=$!
     (
-      youtube=$(check_service youtube 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en')
-      youtube=$(normalize_service_result youtube "$youtube")
-      youtube_status=$(service_result_status youtube "$youtube")
-      youtube_reason=$(printf '%s' "$youtube" | jq -r '.reason // empty' 2>/dev/null)
-      case "$youtube_status" in
-        reachable_only|failed)
-          if [ "$youtube_reason" != 'YouTube requires sign-in to confirm this is not a bot' ]; then
-            youtube_fallback=$(check_service youtube 'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=M7lc1UVf-VE&format=json')
-            youtube_fallback=$(normalize_service_result youtube "$youtube_fallback")
-            youtube=$(select_service_fallback_result youtube "$youtube" "$youtube_fallback")
-          fi
-          ;;
-      esac
-      printf '%s\n' "$youtube" > "$svc_dir/youtube.json"
+      collect_youtube_streaming "$svc_dir" > "$svc_dir/youtube.json"
     ) &
     youtube_pid=$!
     wait "$netflix_pid" 2>/dev/null || true
@@ -1428,32 +1741,11 @@ check_streaming_services() {
     netflix=$(cat "$svc_dir/netflix.json" 2>/dev/null)
     youtube=$(cat "$svc_dir/youtube.json" 2>/dev/null)
     rm -rf "$svc_dir" 2>/dev/null || true
-    netflix=$(normalize_service_result netflix "$netflix")
-    youtube=$(normalize_service_result youtube "$youtube")
+    netflix=$(normalize_streaming_entry netflix "$netflix")
+    youtube=$(normalize_streaming_entry youtube "$youtube")
   else
-    netflix=$(check_service netflix 'https://www.netflix.com/')
-    netflix=$(normalize_service_result netflix "$netflix")
-    netflix_status=$(service_result_status netflix "$netflix")
-    case "$netflix_status" in
-      reachable_only|failed)
-        netflix_fallback=$(check_service netflix 'https://www.netflix.com/title/80018499')
-        netflix_fallback=$(normalize_service_result netflix "$netflix_fallback")
-        netflix=$(select_service_fallback_result netflix "$netflix" "$netflix_fallback")
-        ;;
-    esac
-    youtube=$(check_service youtube 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en')
-    youtube=$(normalize_service_result youtube "$youtube")
-    youtube_status=$(service_result_status youtube "$youtube")
-    youtube_reason=$(printf '%s' "$youtube" | jq -r '.reason // empty' 2>/dev/null)
-    case "$youtube_status" in
-      reachable_only|failed)
-        if [ "$youtube_reason" != 'YouTube requires sign-in to confirm this is not a bot' ]; then
-          youtube_fallback=$(check_service youtube 'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=M7lc1UVf-VE&format=json')
-          youtube_fallback=$(normalize_service_result youtube "$youtube_fallback")
-          youtube=$(select_service_fallback_result youtube "$youtube" "$youtube_fallback")
-        fi
-        ;;
-    esac
+    netflix=$(normalize_streaming_entry netflix "$(collect_netflix_streaming '')")
+    youtube=$(normalize_streaming_entry youtube "$(collect_youtube_streaming '')")
   fi
   jq -cn --argjson netflix "$netflix" --argjson youtube "$youtube" '{netflix:$netflix,youtube:$youtube}'
 }
@@ -1568,7 +1860,12 @@ discover_ipv6() {
     return 0
   fi
   if ! is_http_success "$meta_json"; then
-    if printf '%s' "$meta_json" | jq -e '
+    if [ -n "${PROXY_URL:-}" ] && printf '%s' "$meta_json" | jq -e '
+      type == "object" and
+      (.curl_status == 6 or .curl_status == 7 or .curl_status == 52 or .curl_status == 56 or .curl_status == 97 or
+       .http_code == "502" or .http_code == "503" or .http_code == "504")' >/dev/null 2>&1; then
+      json_error 'ipify_ipv6' 'unavailable' 'public IPv6 path is unavailable via proxy'
+    elif printf '%s' "$meta_json" | jq -e '
       type == "object" and
       has("curl_status") and has("http_code") and
       has("body_status") and has("body_writer_status") and
@@ -2428,6 +2725,350 @@ check_dnsbl() {
   rm -f "$output_file"
 }
 
+neighbor_sample_size() {
+  if [ "${NEIGHBORS_MODE:-auto}" = 'off' ]; then
+    printf '0\n'
+    return 0
+  fi
+  safe_nonnegative_integer "${NEIGHBOR_SAMPLE_SIZE:-}" "$NEIGHBOR_SAMPLE_SIZE_DEFAULT" "$NEIGHBOR_SAMPLE_SIZE_CEILING"
+}
+
+ipv4_subnet24() {
+  local ip old_ifs
+  ip=$1
+  is_ipv4 "$ip" || return 1
+  old_ifs=$IFS; IFS=.; set -- $ip; IFS=$old_ifs
+  printf '%s.%s.%s.0/24\n' "$1" "$2" "$3"
+}
+
+select_neighbor_ipv4s() {
+  local ip count old_ifs a b c h
+  ip=$1
+  count=${2:-$NEIGHBOR_SAMPLE_SIZE_DEFAULT}
+  is_ipv4 "$ip" || return 1
+  [ "$count" -gt 0 ] 2>/dev/null || return 0
+  old_ifs=$IFS; IFS=.; set -- $ip; IFS=$old_ifs
+  a=$1; b=$2; c=$3; h=$4
+  LC_ALL=C awk -v prefix="$a.$b.$c." -v self="$h" -v limit="$count" '
+    BEGIN {
+      emitted = 0
+      seen[self + 0] = 1
+      adj[1] = self - 1
+      adj[2] = self + 1
+      adj[3] = self - 2
+      adj[4] = self + 2
+      for (i = 1; i <= 4 && emitted < limit; i++) {
+        cand = adj[i]
+        if (cand >= 1 && cand <= 254 && !(cand in seen)) {
+          seen[cand] = 1
+          printf "%s%d\tadjacent\n", prefix, cand
+          emitted++
+        }
+      }
+      n_spread = split("16 48 80 112 144 176 208 240 32 64 96 128 160 192 224 1 254 8 24 40 56 72 88 104 120 136 152 168 184 200 216 232 248 4 12 20 28 36 44 52 60", spread, " ")
+      for (i = 1; i <= n_spread && emitted < limit; i++) {
+        cand = spread[i] + 0
+        if (cand >= 1 && cand <= 254 && !(cand in seen)) {
+          seen[cand] = 1
+          printf "%s%d\tsubnet\n", prefix, cand
+          emitted++
+        }
+      }
+      for (cand = 1; cand <= 254 && emitted < limit; cand++) {
+        if (!(cand in seen)) {
+          seen[cand] = 1
+          printf "%s%d\tsubnet\n", prefix, cand
+          emitted++
+        }
+      }
+    }
+  '
+}
+
+scan_tor_subnet_neighbors() {
+  local ip tor_file old_ifs prefix matches total sample_ips
+  ip=$1
+  is_ipv4 "$ip" || {
+    jq -cn '{status:"unavailable",other_exits_count:0,sample_ips:[]}'
+    return 0
+  }
+  tor_file=''
+  if [ -n "${TOR_EXIT_LIST_FILE:-}" ] && [ -f "$TOR_EXIT_LIST_FILE" ] && [ ! -L "$TOR_EXIT_LIST_FILE" ]; then
+    tor_file=$TOR_EXIT_LIST_FILE
+  elif [ -n "${RUN_DIR:-}" ] && [ -f "$RUN_DIR/http/tor_bulk_exit_list.body" ] && [ ! -L "$RUN_DIR/http/tor_bulk_exit_list.body" ]; then
+    tor_file="$RUN_DIR/http/tor_bulk_exit_list.body"
+  fi
+  if [ -z "$tor_file" ] || ! validate_tor_exit_list "$tor_file"; then
+    jq -cn '{status:"unavailable",other_exits_count:0,sample_ips:[]}'
+    return 0
+  fi
+  old_ifs=$IFS; IFS=.; set -- $ip; IFS=$old_ifs
+  prefix="$1.$2.$3."
+  matches=$(LC_ALL=C awk -v prefix="$prefix" -v self="$ip" '
+    index($0, prefix) == 1 && $0 != self && !seen[$0]++ { print $0 }
+  ' "$tor_file")
+  if [ -z "$matches" ]; then
+    jq -cn '{status:"ok",other_exits_count:0,sample_ips:[]}'
+    return 0
+  fi
+  total=$(printf '%s\n' "$matches" | awk 'NF {count++} END {print count + 0}')
+  sample_ips=$(printf '%s\n' "$matches" | head -n 10 | jq -Rsc 'split("\n") | map(select(length > 0))')
+  jq -cn \
+    --argjson total "$total" \
+    --argjson sample_ips "$sample_ips" \
+    '{status:"ok",other_exits_count:$total,sample_ips:$sample_ips}'
+}
+
+probe_neighbor_dnsbl() {
+  local neighbor_ip relation healthy_zones out_file reversed zone_file zone name operator weight response dnsbl_array score_json neighbor_timeout saved_dns_timeout
+  neighbor_ip=$1
+  relation=$2
+  healthy_zones=$3
+  out_file=$4
+  reversed=$(reverse_ipv4 "$neighbor_ip") || return 0
+  zone_file="$out_file.zones"
+  : > "$zone_file"
+
+  saved_dns_timeout=${DNS_WAIT_TIMEOUT:-3}
+  neighbor_timeout=$(safe_positive_integer "$saved_dns_timeout" 2 2)
+  DNS_WAIT_TIMEOUT=$neighbor_timeout
+  for zone in $healthy_zones; do
+    case "$zone" in
+      zen.spamhaus.org) name=''; operator='Spamhaus'; weight=0 ;;
+      truncate.gbudb.net) name='GBUdb Truncate'; operator='GBUdb'; weight=5 ;;
+      z.mailspike.net) name='Mailspike'; operator='Mailspike'; weight=4 ;;
+      bl.spamcop.net) name='SpamCop'; operator='SpamCop'; weight=3 ;;
+      psbl.surriel.com) name='PSBL'; operator='PSBL'; weight=2 ;;
+      bl.blocklist.de) name='blocklist.de'; operator='blocklist.de'; weight=1 ;;
+      *) continue ;;
+    esac
+    response=$(query_dns_a "$reversed.$zone")
+    if [ "$zone" = 'zen.spamhaus.org' ]; then
+      dnsbl_classify_spamhaus "$response" "$zone_file"
+    else
+      dnsbl_classify_single "$name" "$operator" "$zone" "$weight" "$response" "$zone_file"
+    fi
+  done
+  DNS_WAIT_TIMEOUT=$saved_dns_timeout
+
+  dnsbl_array=$(jq -sc '.' "$zone_file" 2>/dev/null) || dnsbl_array='[]'
+  rm -f "$zone_file"
+  score_json=$(score_dnsbl "$dnsbl_array" 2>/dev/null) || score_json='{"score":0,"listed_count":0,"unknown_count":0,"reasons":[]}'
+  printf '%s' "$dnsbl_array" | jq -c \
+    --arg ip "$neighbor_ip" \
+    --arg relation "$relation" \
+    --argjson score_obj "$score_json" '
+    ([.[] | select(.status == "clean" or .status == "listed")] | length > 0) as $checked |
+    ([.[] | select(.status == "listed") | .name]) as $lists |
+    ($score_obj.score // 0) as $score |
+    {
+      ip:$ip,
+      relation:$relation,
+      checked:$checked,
+      listed:(($lists | length) > 0),
+      high_risk:($score >= 4),
+      lists:$lists,
+      score:$score
+    }' > "$out_file"
+}
+
+check_neighbors() {
+  local ip subnet sample_size tor_json work_dir base_dir zone idx pid pids healthy_zones healthy_zones_json
+  local sample_list neighbor_ip relation batch_pids batch_count neighbor_idx neighbor_rows
+  local saved_dns_timeout neighbor_timeout
+  ip=$1
+  if ! is_ipv4 "$ip"; then
+    jq -cn '{source:"neighbors",subnet:null,status:"unknown",reason:"invalid IPv4 address",tor:{status:"unavailable",other_exits_count:0,sample_ips:[]},dnsbl:{status:"unavailable",healthy_zones:[],sampled_count:0,checked_count:0,listed_count:0,high_risk_listed_count:0,clean_count:0,unknown_count:0,listed_ratio:0,by_dataset:{},listed_neighbors:[]}}'
+    return 0
+  fi
+  subnet=$(ipv4_subnet24 "$ip")
+  sample_size=$(neighbor_sample_size)
+  if [ "$sample_size" -eq 0 ] 2>/dev/null; then
+    jq -cn --arg subnet "$subnet" '
+      {
+        source:"neighbors",
+        subnet:$subnet,
+        status:"skipped",
+        reason:"neighbor check disabled",
+        tor:{status:"skipped",other_exits_count:0,sample_ips:[]},
+        dnsbl:{status:"skipped",healthy_zones:[],sampled_count:0,checked_count:0,listed_count:0,high_risk_listed_count:0,clean_count:0,unknown_count:0,listed_ratio:0,by_dataset:{},listed_neighbors:[]}
+      }'
+    return 0
+  fi
+
+  tor_json=$(scan_tor_subnet_neighbors "$ip")
+  base_dir=${RUN_DIR:-${TMPDIR:-/tmp}}
+  [ -d "$base_dir" ] || base_dir=${TMPDIR:-/tmp}
+  work_dir=$(mktemp -d "$base_dir/ip-quality-neighbors.XXXXXX" 2>/dev/null) || {
+    jq -cn --arg subnet "$subnet" --argjson tor "$tor_json" '
+      {
+        source:"neighbors",
+        subnet:$subnet,
+        status:(if $tor.status == "ok" and $tor.other_exits_count >= 2 then "bad" elif $tor.status == "ok" and $tor.other_exits_count >= 1 then "noisy" else "unknown" end),
+        reason:"cannot create neighbor probe workspace",
+        tor:$tor,
+        dnsbl:{status:"unavailable",healthy_zones:[],sampled_count:0,checked_count:0,listed_count:0,high_risk_listed_count:0,clean_count:0,unknown_count:0,listed_ratio:0,by_dataset:{},listed_neighbors:[]}
+      }'
+    return 0
+  }
+
+  # Discover healthy DNSBL zones in parallel so neighbor probes never hammer blocked zones.
+  saved_dns_timeout=${DNS_WAIT_TIMEOUT:-3}
+  neighbor_timeout=$(safe_positive_integer "$saved_dns_timeout" 2 2)
+  idx=0
+  pids=''
+  for zone in zen.spamhaus.org truncate.gbudb.net z.mailspike.net bl.spamcop.net psbl.surriel.com bl.blocklist.de; do
+    idx=$((idx + 1))
+    (
+      DNS_WAIT_TIMEOUT=$neighbor_timeout
+      pos=$(query_dns_a "2.0.0.127.$zone")
+      neg=$(query_dns_a "1.0.0.127.$zone")
+      if dnsbl_zone_healthy "$zone" "$pos" "$neg"; then
+        printf '%s\n' "$zone" > "$work_dir/health-$idx"
+      fi
+    ) &
+    pids="$pids $!"
+  done
+  for pid in $pids; do
+    wait "$pid" 2>/dev/null || true
+  done
+
+  healthy_zones=''
+  for idx in 1 2 3 4 5 6; do
+    if [ -s "$work_dir/health-$idx" ]; then
+      zone=$(sed -n '1p' "$work_dir/health-$idx")
+      if [ -n "$zone" ]; then
+        healthy_zones="$healthy_zones $zone"
+      fi
+    fi
+  done
+  healthy_zones=${healthy_zones# }
+
+  if [ -z "$healthy_zones" ]; then
+    healthy_zones_json='[]'
+    neighbor_rows='[]'
+  else
+    healthy_zones_json=$(printf '%s\n' $healthy_zones | jq -Rsc 'split("\n") | map(select(length > 0))')
+    sample_list=$(select_neighbor_ipv4s "$ip" "$sample_size")
+    neighbor_idx=0
+    batch_count=0
+    batch_pids=''
+    while IFS="$(printf '\t')" read -r neighbor_ip relation; do
+      [ -n "$neighbor_ip" ] || continue
+      if cancellation_requested; then
+        break
+      fi
+      neighbor_idx=$((neighbor_idx + 1))
+      probe_neighbor_dnsbl "$neighbor_ip" "$relation" "$healthy_zones" "$work_dir/n-$neighbor_idx.json" &
+      batch_pids="$batch_pids $!"
+      batch_count=$((batch_count + 1))
+      if [ "$batch_count" -ge 6 ]; then
+        for pid in $batch_pids; do
+          wait "$pid" 2>/dev/null || true
+        done
+        batch_pids=''
+        batch_count=0
+      fi
+    done <<EOF
+$sample_list
+EOF
+    for pid in $batch_pids; do
+      wait "$pid" 2>/dev/null || true
+    done
+    : > "$work_dir/all-neighbors.jsonl"
+    idx=1
+    while [ "$idx" -le "$neighbor_idx" ]; do
+      if [ -s "$work_dir/n-$idx.json" ]; then
+        cat "$work_dir/n-$idx.json" >> "$work_dir/all-neighbors.jsonl"
+      fi
+      idx=$((idx + 1))
+    done
+    neighbor_rows=$(jq -sc '.' "$work_dir/all-neighbors.jsonl" 2>/dev/null) || neighbor_rows='[]'
+  fi
+  rm -rf "$work_dir" 2>/dev/null || true
+
+  jq -cn \
+    --arg subnet "$subnet" \
+    --argjson sample_size "$sample_size" \
+    --argjson tor "$tor_json" \
+    --argjson healthy_zones "$healthy_zones_json" \
+    --argjson rows "$neighbor_rows" '
+    ($rows | length) as $observed |
+    (if ($healthy_zones | length) == 0 then 0 else $sample_size end) as $sampled_count |
+    ([$rows[] | select(.checked == true)] | length) as $checked_count |
+    ([$rows[] | select(.listed == true)] | length) as $listed_count |
+    ([$rows[] | select(.high_risk == true)] | length) as $high_risk_count |
+    ([$rows[] | select(.checked == true and .listed == false)] | length) as $clean_count |
+    (if $sampled_count > $checked_count then ($sampled_count - $checked_count) else 0 end) as $unknown_count |
+    (if $checked_count == 0 then 0 else ((($listed_count * 1000 / $checked_count) | round) / 1000) end) as $listed_ratio |
+    (
+      reduce ($rows[] | select(.listed == true) | .lists[]) as $ds ({}; .[$ds] = ((.[$ds] // 0) + 1))
+    ) as $by_dataset |
+    (
+      [$rows[] | select(.listed == true) | {ip, relation, lists, score}] |
+      sort_by([(-.score), (if .relation == "adjacent" then 0 else 1 end), .ip])
+    ) as $listed_neighbors |
+    ($tor.status == "ok") as $tor_ok |
+    ($tor.other_exits_count // 0) as $tor_count |
+    (if ($healthy_zones | length) > 0 and $checked_count > 0 then "ok" else "unavailable" end) as $dnsbl_status |
+    (
+      if ($tor_ok and $tor_count >= 2) or
+         ($checked_count > 0 and $listed_count >= 2 and ($listed_count * 4) >= $checked_count) or
+         ($high_risk_count >= 2) then
+        {
+          status:"bad",
+          reason:(
+            [
+              (if $tor_ok and $tor_count >= 2 then ("同 /24 存在 " + ($tor_count | tostring) + " 个其他 Tor 出口") else empty end),
+              (if $checked_count > 0 and $listed_count >= 2 and ($listed_count * 4) >= $checked_count then ("抽样邻居 DNSBL 命中率较高（" + ($listed_count | tostring) + "/" + ($checked_count | tostring) + "）") else empty end),
+              (if $high_risk_count >= 2 then (($high_risk_count | tostring) + " 个邻居命中高权重 DNSBL") else empty end)
+            ] | join("；")
+          )
+        }
+      elif ($tor_ok and $tor_count >= 1) or ($listed_count >= 1) then
+        {
+          status:"noisy",
+          reason:(
+            [
+              (if $tor_ok and $tor_count >= 1 then ("同 /24 存在 " + ($tor_count | tostring) + " 个其他 Tor 出口") else empty end),
+              (if $listed_count >= 1 then ("抽样邻居中有 " + ($listed_count | tostring) + "/" + ($checked_count | tostring) + " 个命中 DNSBL") else empty end)
+            ] | join("；")
+          )
+        }
+      elif $checked_count > 0 and ($checked_count * 2) >= $sampled_count then
+        {
+          status:"clean",
+          reason:(if $tor_ok then "同 /24 未发现其他 Tor 出口且抽样邻居 DNSBL 干净" else "抽样邻居 DNSBL 干净（Tor 出口列表不可用）" end)
+        }
+      else
+        {
+          status:"unknown",
+          reason:"缺少足够健康的 DNSBL 邻居抽样结果"
+        }
+      end
+    ) as $verdict |
+    {
+      source:"neighbors",
+      subnet:$subnet,
+      status:$verdict.status,
+      reason:$verdict.reason,
+      tor:$tor,
+      dnsbl:{
+        status:$dnsbl_status,
+        healthy_zones:$healthy_zones,
+        sampled_count:$sampled_count,
+        checked_count:$checked_count,
+        listed_count:$listed_count,
+        high_risk_listed_count:$high_risk_count,
+        clean_count:$clean_count,
+        unknown_count:$unknown_count,
+        listed_ratio:$listed_ratio,
+        by_dataset:$by_dataset,
+        listed_neighbors:$listed_neighbors
+      }
+    }'
+}
+
 score_dnsbl() {
   local dnsbl_json
   dnsbl_json=$1
@@ -2792,10 +3433,11 @@ smtp_optional_support_available() {
 }
 
 run_smtp25_handshake() {
-  local transcript_file stderr_file timeout_cmd smtp_ipv4 smtp_program
+  local transcript_file stderr_file timeout_cmd smtp_ipv4 smtp_timeout smtp_program
   transcript_file=$1
   stderr_file=$2
   timeout_cmd=$(smtp_timeout_command) || return 127
+  smtp_timeout=$(safe_positive_integer "${SMTP_TIMEOUT:-}" "$SMTP_TIMEOUT_DEFAULT" "$SMTP_TIMEOUT_CEILING")
   smtp_ipv4=$(dig +time="$DNS_WAIT_TIMEOUT" +tries="$DNS_TRIES" +short A smtp.freesmtpservers.com 2>/dev/null | head -n 1)
   is_ipv4 "${smtp_ipv4:-}" || smtp_ipv4=''
   smtp_program='transcript_file=$1
@@ -2808,7 +3450,7 @@ fi
 carriage_return=$(printf "\r")
 banner_complete=false
 rejection_code=
-while IFS= read -r -t 12 line <&3; do
+while IFS= read -r -t 5 line <&3; do
   line=${line%"$carriage_return"}
   printf "%s\n" "$line" >> "$transcript_file"
   if [ -n "$rejection_code" ]; then
@@ -2838,7 +3480,7 @@ done
 printf "EHLO ip-quality-check.invalid\r\n" >&3 || exit 74
 ehlo_complete=false
 rejection_code=
-while IFS= read -r -t 8 line <&3; do
+while IFS= read -r -t 4 line <&3; do
   line=${line%"$carriage_return"}
   printf "%s\n" "$line" >> "$transcript_file"
   if [ -n "$rejection_code" ]; then
@@ -2868,7 +3510,7 @@ done
 printf "QUIT\r\n" >&3 || exit 77
 quit_complete=false
 rejection_code=
-while IFS= read -r -t 5 line <&3; do
+while IFS= read -r -t 3 line <&3; do
   line=${line%"$carriage_return"}
   printf "%s\n" "$line" >> "$transcript_file"
   if [ -n "$rejection_code" ]; then
@@ -2896,11 +3538,15 @@ while IFS= read -r -t 5 line <&3; do
 done
 [ "$quit_complete" = true ] || exit 78
 exit 0'
-  "$timeout_cmd" 20 bash -c "$smtp_program" bash "$transcript_file" "$smtp_ipv4" 2> "$stderr_file"
+  "$timeout_cmd" "$smtp_timeout" bash -c "$smtp_program" bash "$transcript_file" "$smtp_ipv4" 2> "$stderr_file"
 }
 
 check_smtp25() {
   local transcript_file stderr_file handshake_status result error_text base_dir
+  if [ -n "${PROXY_URL:-}" ]; then
+    jq -n '{source:"smtp25",host:"smtp.freesmtpservers.com",port:25,status:"untested",reason:"SMTP port 25 probe is skipped in proxy mode"}'
+    return 0
+  fi
   if ! smtp_optional_support_available; then
     jq -n '{source:"smtp25",host:"smtp.freesmtpservers.com",port:25,status:"untested",reason:"optional timeout or Bash support is unavailable"}'
     return 0
@@ -3117,9 +3763,19 @@ build_summary() {
     (if ($missing_sources | length) > 0 then
        $invalid_reason + "（" + ($missing_sources | join("，")) + "）"
      else $invalid_reason end) as $incomplete_reason |
+    object_or_empty(.meta) as $meta |
+    object_or_empty(.neighbors) as $neighbors |
     ([$limitation] +
+     (if $meta.proxy_enabled == true then
+        ["代理模式下已跳过 SMTP 25 端口直连检测"]
+      else [] end) +
      (if $dnsbl_coverage_valid and $dnsbl_score.unknown_count > 0 then
         [(($dnsbl_score.unknown_count | tostring) + " 个 DNSBL 数据集状态未知，未按 clean 处理")]
+      else [] end) +
+     (if $neighbors.status == "bad" then
+        ["同 /24 网段坏邻居密集（" + (($neighbors.reason // "邻居风险较高") | tostring) + "），即使本机 IP 干净也可能受连坐风控影响"]
+      elif $neighbors.status == "noisy" then
+        ["同 /24 网段存在异常邻居（" + (($neighbors.reason // "存在异常邻居") | tostring) + "），建议关注连坐风险"]
       else [] end)) as $limitations |
 
     ([
@@ -3162,12 +3818,13 @@ normalize_report_sections() {
         dnsbl:(if (.dnsbl | type) == "array" then .dnsbl else [] end),
         mail:(if (.mail | type) == "object" then .mail else {} end),
         streaming:(if (.streaming | type) == "object" then .streaming else {} end),
-        ai:(if (.ai | type) == "object" then .ai else {} end)
+        ai:(if (.ai | type) == "object" then .ai else {} end),
+        neighbors:(if (.neighbors | type) == "object" then .neighbors else {} end)
       }
     ' "$aggregate_file"
   else
     jq -cn --arg version "$SCRIPT_VERSION" '
-      {meta:{version:$version},network:{ipv4:null,ipv6:null},sources:{},reputation:{},dnsbl:[],mail:{},streaming:{},ai:{}}'
+      {meta:{version:$version},network:{ipv4:null,ipv6:null},sources:{},reputation:{},dnsbl:[],mail:{},streaming:{},ai:{},neighbors:{}}'
   fi
 }
 
@@ -3191,6 +3848,7 @@ assemble_report() {
       mail:$aggregate.mail,
       streaming:$aggregate.streaming,
       ai:$aggregate.ai,
+      neighbors:$aggregate.neighbors,
       summary:$summary
     }'
 }
@@ -3203,9 +3861,15 @@ render_json() {
 }
 
 render_text() {
-  local report_file heading_color good_color average_color poor_color reset_color use_color
+  local report_file heading_color good_color average_color poor_color reset_color use_color full_ip_flag
   report_file=${1:-}
   [ -n "$report_file" ] && json_file_is_single_object "$report_file" || return 1
+
+  if [ "${FULL_IP:-0}" = '1' ]; then
+    full_ip_flag=1
+  else
+    full_ip_flag=0
+  fi
 
   heading_color=''
   good_color=''
@@ -3233,7 +3897,8 @@ render_text() {
     --arg good_color "$good_color" \
     --arg average_color "$average_color" \
     --arg poor_color "$poor_color" \
-    --arg reset_color "$reset_color" '
+    --arg reset_color "$reset_color" \
+    --argjson full_ip "$full_ip_flag" '
     def object_or_empty($value): if ($value | type) == "object" then $value else {} end;
     def clean_text:
       tostring |
@@ -3242,6 +3907,38 @@ render_text() {
       gsub("[\\x00-\\x1f\\x7f]"; " ") |
       gsub("  +"; " ") |
       gsub("^ +| +$"; "");
+    def mask_ipv4($ip):
+      if $full_ip == 1 then $ip
+      elif ($ip | type) == "string" and ($ip | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$")) then
+        ($ip | split(".") | .[0] + "." + .[1] + ".*.*")
+      else $ip end;
+    def mask_cidr($cidr):
+      if $full_ip == 1 then $cidr
+      elif ($cidr | type) == "string" and ($cidr | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$")) then
+        ($cidr | split("/") | (.[0] | split(".") | .[0] + "." + .[1] + ".*.*") + "/" + .[1])
+      else $cidr end;
+    def mask_ipv6($ip):
+      if $full_ip == 1 then $ip
+      elif ($ip | type) == "string" and ($ip | contains(":")) then
+        ($ip | split(":") |
+         if (.[0] | length) > 0 and (.[1] | length) > 0 then .[0] + ":" + .[1] + ":*:*"
+         elif (.[0] | length) > 0 then .[0] + ":*:*"
+         else "*:*" end)
+      else $ip end;
+    def mask_ptr_host($host; $ipv4):
+      if $full_ip == 1 then $host
+      elif ($host | type) == "string" and ($ipv4 | type) == "string" and ($ipv4 | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$")) then
+        ($ipv4 | split(".")) as $o |
+        ($o[0] + "." + $o[1] + "." + $o[2] + "." + $o[3]) as $dot |
+        ($o[0] + "-" + $o[1] + "-" + $o[2] + "-" + $o[3]) as $dash |
+        ($o[3] + "." + $o[2] + "." + $o[1] + "." + $o[0]) as $rdot |
+        ($o[3] + "-" + $o[2] + "-" + $o[1] + "-" + $o[0]) as $rdash |
+        ($host |
+          split($dot) | join($o[0] + "." + $o[1] + ".*.*") |
+          split($dash) | join($o[0] + "-" + $o[1] + "-*-*") |
+          split($rdot) | join("*.*." + $o[1] + "." + $o[0]) |
+          split($rdash) | join("*-*-" + $o[1] + "-" + $o[0]))
+      else $host end;
     def scalar_text($value):
       if $value == null then "未知"
       elif ($value | type) == "string" then
@@ -3261,6 +3958,30 @@ render_text() {
       elif $service_status == "failed" then "检测失败"
       else "未检测"
       end;
+    def streaming_status_text($service; $entry):
+      service_status_text($entry) as $base |
+      if ($entry | type) != "object" then $base
+      else
+        (if $service == "netflix" then
+           [
+             (if $entry.catalog_access == "full" then "全片库"
+              elif $entry.catalog_access == "originals_only" then "仅自制剧"
+              else empty end),
+             (if ($entry.region | type) == "string" and ($entry.region | test("^[A-Z]{2}$")) then ("地区：" + $entry.region) else empty end)
+           ]
+         elif $service == "youtube" then
+           [
+             (if $entry.region == "CN" then "地区：CN/疑似送中"
+              elif ($entry.region | type) == "string" and ($entry.region | test("^[A-Z]{2}$")) then ("地区：" + $entry.region)
+              else empty end),
+             (if $entry.premium_available == true then "Premium 可用"
+              elif $entry.premium_available == false then "Premium 不可用"
+              else empty end)
+           ]
+         else [] end) as $details |
+        if ($details | length) > 0 then $base + "（" + ($details | join("，")) + "）"
+        else $base end
+      end;
     def ptr_status_text($ptr):
       if ($ptr | type) != "object" then "未检测"
       elif $ptr.status == "ok" and $ptr.forward_confirmed == true then "存在，正向确认"
@@ -3275,7 +3996,9 @@ render_text() {
       elif $mail.status == "available" then "可用"
       elif $mail.status == "remote_rejected" then "远端明确拒绝"
       elif $mail.status == "blocked_or_unreachable" then "受阻或不可达"
-      elif $mail.status == "untested" then "未测试"
+      elif $mail.status == "untested" then
+        if (($mail.reason // "") | tostring | contains("proxy mode")) then "未测试（代理模式跳过）"
+        else "未测试" end
       else "未检测"
       end;
     def string_array($value):
@@ -3304,14 +4027,86 @@ render_text() {
       elif ($uniq | length) == 1 then "  " + $label + "：" + $uniq[0]
       else "  " + $label + "：不一致（" + ($items | map(.source + "=" + .value) | join("，")) + "）"
       end;
-    def ptr_line($ptr):
+    def field_line_ci($label; $pairs):
+      [$pairs[] | select((.value | type) == "string" and (.value | length) > 0)] as $items |
+      ([$items[].value | ascii_downcase] | unique) as $uniq_lower |
+      if ($items | length) == 0 then "  " + $label + "：未知"
+      elif ($uniq_lower | length) == 1 then
+        ($items | group_by(.value) |
+          sort_by([-(length), (if .[0].source == "rdap" then 0 elif .[0].source == "proxycheck.io" then 1 else 2 end), .[0].value]) |
+          .[0][0].value) as $preferred |
+        "  " + $label + "：" + $preferred
+      else "  " + $label + "：不一致（" + ($items | map(.source + "=" + .value) | join("，")) + "）"
+      end;
+    def ptr_line($ptr; $ipv4):
       ptr_status_text($ptr) as $status_text |
-      (if ($ptr | type) == "object" and $ptr.status == "ok" then string_array($ptr.hostnames) else [] end) as $hosts |
+      (if ($ptr | type) == "object" and $ptr.status == "ok" then (string_array($ptr.hostnames) | map(mask_ptr_host(.; $ipv4))) else [] end) as $hosts |
       if ($hosts | length) > 0 then "  PTR：" + $status_text + "（" + ($hosts | join("、")) + "）"
       else "  PTR：" + $status_text
       end;
+    def neighbor_status_text($neighbors):
+      if ($neighbors | type) != "object" then "未检测"
+      elif $neighbors.status == "clean" then "干净"
+      elif $neighbors.status == "noisy" then "偏脏（存在坏邻居）"
+      elif $neighbors.status == "bad" then "较差（坏邻居密集）"
+      elif $neighbors.status == "skipped" then "已跳过"
+      elif $neighbors.status == "unknown" then "未知"
+      else "未检测"
+      end;
+    def neighbor_lines($neighbors):
+      object_or_empty($neighbors) as $n |
+      object_or_empty($n.tor) as $ntor |
+      object_or_empty($n.dnsbl) as $ndnsbl |
+      neighbor_status_text($n) as $status_text |
+      (if ($n.subnet | type) == "string" then mask_cidr($n.subnet | clean_text) else scalar_text($n.subnet) end) as $subnet_text |
+      if ($n.status == null) then
+        ["  邻居评价：未检测"]
+      elif $n.status == "skipped" then
+        [
+          ("  网段：" + $subnet_text),
+          ("  邻居评价：" + $status_text)
+        ]
+      else
+        (if $ntor.status == "ok" then
+           (($ntor.other_exits_count // 0 | tostring) + " 个（不含本机）" +
+            (if (($ntor.sample_ips | type) == "array") and (($ntor.sample_ips | length) > 0) then
+               "：" + (string_array($ntor.sample_ips) | .[:5] | map(mask_ipv4(.)) | join("、"))
+             else "" end))
+         else "未知" end) as $tor_text |
+        (if $ndnsbl.status == "ok" then
+           ("已检 " + (($ndnsbl.checked_count // 0) | tostring) + "/" + (($ndnsbl.sampled_count // 0) | tostring) +
+            "，命中 " + (($ndnsbl.listed_count // 0) | tostring) + " 个（" +
+            ((((($ndnsbl.listed_ratio // 0) * 1000) | round) / 10) | tostring) + "%）" +
+            (if (($ndnsbl.high_risk_listed_count // 0) > 0) then
+               "，高风险 " + (($ndnsbl.high_risk_listed_count // 0) | tostring) + " 个"
+             else "" end))
+         else "不可用" end) as $dnsbl_summary |
+        (if ($ndnsbl.by_dataset | type) == "object" and (($ndnsbl.by_dataset | length) > 0) then
+           ($ndnsbl.by_dataset | to_entries | sort_by([(-.value), .key]) | map((.key | clean_text) + "(" + (.value | tostring) + ")") | join("、"))
+         else "" end) as $dataset_summary |
+        (if ($ndnsbl.listed_neighbors | type) == "array" and (($ndnsbl.listed_neighbors | length) > 0) then
+           ($ndnsbl.listed_neighbors | .[:6] | map(
+             (if type == "object" then
+                ((.ip // "" | clean_text | mask_ipv4(.)) + " [" +
+                 (if .relation == "adjacent" then "相邻" else "同段" end) + ": " +
+                 (string_array(.lists) | join("/")) + "]")
+              else empty end)
+           ) | join("、"))
+         else "" end) as $listed_text |
+        [
+          ("  网段：" + $subnet_text),
+          ("  邻居评价：" + $status_text),
+          ("  同段 Tor 出口：" + $tor_text),
+          ("  DNSBL 抽样：" + $dnsbl_summary)
+        ] +
+        (if $dataset_summary != "" then [("  命中分布：" + $dataset_summary)] else [] end) +
+        (if $listed_text != "" then [("  异常邻居：" + $listed_text)]
+         elif $ndnsbl.status == "ok" then ["  异常邻居：无"]
+         else [] end)
+      end;
 
     . as $report |
+    object_or_empty($report.meta) as $meta |
     object_or_empty($report.network) as $network |
     object_or_empty($report.sources) as $sources |
     object_or_empty($sources.consistency) as $consistency |
@@ -3329,6 +4124,7 @@ render_text() {
     object_or_empty($report.mail) as $mail |
     object_or_empty($report.streaming) as $streaming |
     object_or_empty($report.ai) as $ai |
+    object_or_empty($report.neighbors) as $neighbors |
     object_or_empty($report.summary) as $summary |
     (if $summary.grade == "good" then $good_color
      elif $summary.grade == "average" then $average_color
@@ -3348,11 +4144,11 @@ render_text() {
       ])
      end) as $asn_line |
     field_line("前缀"; [
-      (if source_ok($ripe) then {source:"ripestat", value:(display_text($ripe.prefix) // empty)} else empty end),
-      (if source_ok($cymru) then {source:"team_cymru", value:(display_text($cymru.prefix) // empty)} else empty end),
-      (if source_ok($proxycheck) then {source:"proxycheck.io", value:(display_text($proxy_network.range) // empty)} else empty end)
+      (if source_ok($ripe) then {source:"ripestat", value:((display_text($ripe.prefix) | mask_cidr(.)) // empty)} else empty end),
+      (if source_ok($cymru) then {source:"team_cymru", value:((display_text($cymru.prefix) | mask_cidr(.)) // empty)} else empty end),
+      (if source_ok($proxycheck) then {source:"proxycheck.io", value:((display_text($proxy_network.range) | mask_cidr(.)) // empty)} else empty end)
     ]) as $prefix_line |
-    field_line("组织"; [
+    field_line_ci("组织"; [
       (if source_ok($ipwho) then {source:"ipwho.is", value:(display_text($ipwho.organization) // display_text($ipwho.isp) // empty)} else empty end),
       (if source_ok($rdap) then {source:"rdap", value:(display_text($rdap.registrant) // display_text($rdap.network_name) // empty)} else empty end),
       (if source_ok($proxycheck) then {source:"proxycheck.io", value:(display_text($proxy_network.organisation) // display_text($proxy_network.provider) // empty)} else empty end)
@@ -3378,11 +4174,18 @@ render_text() {
         (if source_ok($rdap) then {source:"rdap", value:(((display_text($rdap.country) // "") | ascii_upcase) | if . == "" then empty else . end)} else empty end)
       ])
      end) as $country_line |
+    (if ($network.ipv4 | type) == "string" then mask_ipv4($network.ipv4 | clean_text) else scalar_text($network.ipv4) end) as $ipv4_text |
+    (if $network.ipv6 == null and $network.ipv6_status == "unavailable" then "不可用"
+     elif ($network.ipv6 | type) == "string" then mask_ipv6($network.ipv6 | clean_text)
+     else scalar_text($network.ipv6) end) as $ipv6_text |
     ([
       ($heading_color + "IP 质量检测报告" + $reset_color),
-      "1. 网络与归属",
-      ("  IPv4：" + scalar_text($network.ipv4)),
-      ("  IPv6：" + (if $network.ipv6 == null and $network.ipv6_status == "unavailable" then "不可用" else scalar_text($network.ipv6) end)),
+      "1. 网络与归属"
+    ] +
+    (if $meta.proxy_enabled == true then ["  探测模式：代理出口"] else [] end) +
+    [
+      ("  IPv4：" + $ipv4_text),
+      ("  IPv6：" + $ipv6_text),
       $asn_line,
       $prefix_line,
       $org_line,
@@ -3400,7 +4203,7 @@ render_text() {
       ("  置信度：" + scalar_text($detections.confidence)),
       ("  Tor Project 出口：" + boolean_text($tor_project.is_tor_exit)),
       "3. PTR 与 DNSBL",
-      ptr_line($reputation.ptr),
+      ptr_line($reputation.ptr; $network.ipv4),
       ("  DNSBL 分数：" + scalar_text($dnsbl_score.score)),
       ("  DNSBL 命中数：" + scalar_text($dnsbl_score.listed_count)),
       ("  DNSBL 未知数：" + scalar_text($dnsbl_score.unknown_count)),
@@ -3408,14 +4211,18 @@ render_text() {
       "4. 邮件端口",
       ("  SMTP 25：" + mail_status_text($mail)),
       "5. 流媒体",
-      ("  Netflix：" + service_status_text($streaming.netflix)),
-      ("  YouTube：" + service_status_text($streaming.youtube)),
+      ("  Netflix：" + streaming_status_text("netflix"; $streaming.netflix)),
+      ("  YouTube：" + streaming_status_text("youtube"; $streaming.youtube)),
       "6. AI 服务",
       ("  ChatGPT：" + service_status_text($ai.chatgpt)),
       ("  Gemini：" + service_status_text($ai.gemini)),
       ("  Grok：" + service_status_text($ai.grok)),
       ("  Claude：" + service_status_text($ai.claude)),
-      "7. 综合结论与限制",
+      "7. 同段邻居质量（/24）"
+    ] +
+    neighbor_lines($neighbors) +
+    [
+      "8. 综合结论与限制",
       ($summary_color + "  综合评级：" + scalar_text($summary.label) + $reset_color)
     ] +
     (if ($summary_reasons | length) > 0 then ($summary_reasons | map("  评级依据：" + .)) else ["  评级依据：未提供"] end) +
@@ -3426,7 +4233,7 @@ render_text() {
 
 result_name_is_allowed() {
   case "${1:-}" in
-    ipwho|ripe|cymru|rdap|proxycheck|tor_project|ptr|dnsbl|mail|streaming|ai) return 0 ;;
+    ipwho|ripe|cymru|rdap|proxycheck|tor_project|ptr|dnsbl|mail|streaming|ai|neighbors) return 0 ;;
   esac
   return 1
 }
@@ -3472,6 +4279,12 @@ canonical_collector_error() {
          gemini:{service:"gemini",status:"failed",http_code:0,final_url:"",reason:$reason},
          grok:{service:"grok",status:"failed",http_code:0,final_url:"",reason:$reason},
          claude:{service:"claude",status:"failed",http_code:0,final_url:"",reason:$reason}}'
+      ;;
+    neighbors)
+      jq -cn --arg reason "$error_message" '
+        {source:"neighbors",subnet:null,status:"unknown",reason:$reason,
+         tor:{status:"unavailable",other_exits_count:0,sample_ips:[]},
+         dnsbl:{status:"unavailable",healthy_zones:[],sampled_count:0,checked_count:0,listed_count:0,high_risk_listed_count:0,clean_count:0,unknown_count:0,listed_ratio:0,by_dataset:{},listed_neighbors:[]}}'
       ;;
     *)
       case "$result_name" in
@@ -3626,7 +4439,7 @@ validate_result_file() {
 validate_all_result_files() {
   local result_name validation_failed
   validation_failed=0
-  for result_name in ipwho ripe cymru rdap proxycheck tor_project ptr dnsbl mail streaming ai; do
+  for result_name in ipwho ripe cymru rdap proxycheck tor_project ptr dnsbl mail streaming ai neighbors; do
     validate_result_file "$result_name" || validation_failed=1
   done
   [ "$validation_failed" -eq 0 ]
@@ -3859,6 +4672,7 @@ dnsbl check_dnsbl
 mail check_smtp25
 streaming check_streaming_services
 ai check_ai_services
+neighbors check_neighbors
 EOF
   if [ "$batch_count" -ne 0 ]; then
     wait_collector_batch "$batch_pids"
@@ -3967,7 +4781,7 @@ emit_no_public_ipv4() {
 build_aggregate() {
   local ipv4_discovery ipv6_discovery aggregate_file
   local ipv4_address ipv6_address ipv6_status
-  local ipwho ripe cymru rdap proxycheck tor_project ptr dnsbl mail streaming ai
+  local ipwho ripe cymru rdap proxycheck tor_project ptr dnsbl mail streaming ai neighbors
   local ownership_sources consistency dnsbl_score
   ipv4_discovery=$1
   ipv6_discovery=$2
@@ -3987,6 +4801,7 @@ build_aggregate() {
   mail=$(jq -c '.' "$RUN_DIR/results/mail.json") || return 1
   streaming=$(jq -c '.' "$RUN_DIR/results/streaming.json") || return 1
   ai=$(jq -c '.' "$RUN_DIR/results/ai.json") || return 1
+  neighbors=$(jq -c '.' "$RUN_DIR/results/neighbors.json") || return 1
 
   ownership_sources=$(jq -cn \
     --argjson ipwho "$ipwho" \
@@ -4004,8 +4819,12 @@ build_aggregate() {
     dnsbl_score=$(jq -cn '{score:0,listed_count:0,unknown_count:1,reasons:[]}')
   fi
 
+  local proxy_enabled
+  if [ -n "${PROXY_URL:-}" ]; then proxy_enabled=true; else proxy_enabled=false; fi
+
   jq -cn \
     --arg version "$SCRIPT_VERSION" \
+    --argjson proxy_enabled "$proxy_enabled" \
     --arg ipv4 "$ipv4_address" \
     --argjson ipv6 "$ipv6_address" \
     --arg ipv6_status "$ipv6_status" \
@@ -4023,9 +4842,10 @@ build_aggregate() {
     --argjson dnsbl "$dnsbl" \
     --argjson mail "$mail" \
     --argjson streaming "$streaming" \
-    --argjson ai "$ai" '
+    --argjson ai "$ai" \
+    --argjson neighbors "$neighbors" '
     {
-      meta:{version:$version},
+      meta:(if $proxy_enabled then {version:$version,proxy_enabled:true} else {version:$version} end),
       network:{ipv4:$ipv4,ipv6:$ipv6,ipv4_status:"ok",ipv6_status:$ipv6_status},
       sources:{
         public_ipv4:$public_ipv4,
@@ -4042,7 +4862,8 @@ build_aggregate() {
       dnsbl:$dnsbl,
       mail:$mail,
       streaming:$streaming,
-      ai:$ai
+      ai:$ai,
+      neighbors:$neighbors
     }' > "$aggregate_file" || return 1
   json_file_is_single_object "$aggregate_file"
 }

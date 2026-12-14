@@ -2272,12 +2272,18 @@ test_service_collectors_and_safety() {
   assert_jq "$result" '.status' 'failed' 'check_service rejects unsupported service names'
 
   : > "$tmp/streaming.log"
+  printf '<title>Breaking Bad | Netflix</title><a>Join Now</a><script>{"country":"US"}</script>\n' > "$tmp/netflix-bb-ok.html"
+  printf '<title>YouTube Premium</title><script>{"INNERTUBE_CONTEXT_GL":"US"}</script><button>Try 1 month for $0</button>\n' > "$tmp/youtube-premium-ok.html"
   streaming=$(
     HTTP_LOG="$tmp/streaming.log"
     http_capture() {
       printf '%s|%s\n' "$1" "$2" >> "$HTTP_LOG"
       if [ "$2" = 'https://www.netflix.com/' ]; then
         service_http_meta "$FIXTURES/http/netflix-normal.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      elif [ "$2" = 'https://www.netflix.com/title/70143836' ]; then
+        service_http_meta "$tmp/netflix-bb-ok.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      elif [ "$2" = 'https://www.youtube.com/premium?hl=en' ]; then
+        service_http_meta "$tmp/youtube-premium-ok.html" "$FIXTURES/http/normal.headers" 200 "$2"
       else
         service_http_meta "$FIXTURES/http/youtube-normal.html" "$FIXTURES/http/normal.headers" 200 "$2"
       fi
@@ -2286,11 +2292,17 @@ test_service_collectors_and_safety() {
   )
   assert_jq "$streaming" 'keys | sort | join(",")' 'netflix,youtube' 'streaming collector returns stable service keys'
   assert_jq "$streaming" '.netflix.status' 'normal_flow' 'streaming collector includes Netflix result'
+  assert_jq "$streaming" '.netflix.catalog_access' 'full' 'streaming collector identifies full Netflix catalog access'
+  assert_jq "$streaming" '.netflix.region' 'US' 'streaming collector extracts Netflix region'
   assert_jq "$streaming" '.youtube.status' 'normal_flow' 'streaming collector includes YouTube result'
+  assert_jq "$streaming" '.youtube.region' 'US' 'streaming collector extracts YouTube region'
+  assert_jq "$streaming" '.youtube.premium_available' 'true' 'streaming collector identifies YouTube Premium availability'
   assert_contains "$(cat "$tmp/streaming.log")" 'https://www.netflix.com/' 'streaming collector uses exact Netflix homepage endpoint'
+  assert_contains "$(cat "$tmp/streaming.log")" 'https://www.netflix.com/title/70143836' 'streaming collector probes Netflix non-original title endpoint'
   assert_contains "$(cat "$tmp/streaming.log")" 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en' 'streaming collector uses exact YouTube watch endpoint'
+  assert_contains "$(cat "$tmp/streaming.log")" 'https://www.youtube.com/premium?hl=en' 'streaming collector probes YouTube Premium endpoint'
   streaming_calls=$(wc -l < "$tmp/streaming.log" | tr -d ' ')
-  if [ "$streaming_calls" = '2' ]; then pass 'normal streaming flow makes exactly two bounded captures'; else fail "normal streaming flow makes exactly two bounded captures: got $streaming_calls"; fi
+  if [ "$streaming_calls" = '4' ]; then pass 'normal full-catalog streaming flow makes exactly four bounded captures'; else fail "normal full-catalog streaming flow makes exactly four bounded captures: got $streaming_calls"; fi
 
   printf '{"title":"YouTube Developers Live: Embedded Web Player Customization","author_name":"Google Developers"}\n' > "$tmp/youtube-oembed.json"
   : > "$tmp/youtube-fallback.log"
@@ -2755,11 +2767,11 @@ test_report_assembly_and_json_rendering() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/ip-quality-report-test.XXXXXX") || return 1
   report=$(assemble_report "$FIXTURES/report/aggregate-hosting.json")
   assert_single_json_object "$report" 'assembled report is exactly one JSON object'
-  assert_jq "$report" 'keys | sort | join(",")' 'ai,dnsbl,mail,meta,network,reputation,sources,streaming,summary' 'assembled report has the exact stable top-level schema'
+  assert_jq "$report" 'keys | sort | join(",")' 'ai,dnsbl,mail,meta,neighbors,network,reputation,sources,streaming,summary' 'assembled report has the exact stable top-level schema'
   assert_jq "$report" '.meta.version' '0.1.0' 'assembled report preserves metadata'
   assert_jq "$report" '.network.ipv4' '203.0.113.109' 'assembled report preserves network data'
   assert_jq "$report" '.summary.grade' 'good' 'assembled report adds the computed summary'
-  assert_jq "$report" '[.meta,.network,.sources,.reputation,.mail,.streaming,.ai,.summary] | all(.[]; type == "object")' 'true' 'assembled report object sections have stable types'
+  assert_jq "$report" '[.meta,.network,.sources,.reputation,.mail,.streaming,.ai,.neighbors,.summary] | all(.[]; type == "object")' 'true' 'assembled report object sections have stable types'
   assert_jq "$report" '.dnsbl | type' 'array' 'assembled report DNSBL section has a stable array type'
 
   jq '.extra_top_level = "must be dropped" | .summary = {grade:"stale"}' "$FIXTURES/report/aggregate-hosting.json" > "$tmp/extra.json"
@@ -2770,7 +2782,7 @@ test_report_assembly_and_json_rendering() {
   printf 'not-json\n' > "$tmp/malformed.json"
   malformed_report=$(assemble_report "$tmp/malformed.json" 2>/dev/null)
   assert_single_json_object "$malformed_report" 'malformed aggregate still assembles one conservative report'
-  assert_jq "$malformed_report" 'keys | sort | join(",")' 'ai,dnsbl,mail,meta,network,reputation,sources,streaming,summary' 'malformed aggregate keeps the fixed report schema'
+  assert_jq "$malformed_report" 'keys | sort | join(",")' 'ai,dnsbl,mail,meta,neighbors,network,reputation,sources,streaming,summary' 'malformed aggregate keeps the fixed report schema'
   assert_jq "$malformed_report" '.summary.grade' 'average' 'malformed aggregate report is conservatively average'
   assert_jq "$malformed_report" '.dnsbl | type' 'array' 'malformed aggregate report uses an empty DNSBL array'
 
@@ -2835,11 +2847,12 @@ test_chinese_text_rendering() {
     '4. 邮件端口' \
     '5. 流媒体' \
     '6. AI 服务' \
-    '7. 综合结论与限制'; do
+    '7. 同段邻居质量（/24）' \
+    '8. 综合结论与限制'; do
     assert_contains "$text_output" "$section_title" "text report includes section $section_title"
   done
-  section_count=$(printf '%s\n' "$text_output" | grep -Ec '^[1-7]\. ' || true)
-  if [ "$section_count" = '7' ]; then pass 'text report has exactly seven numbered sections'; else fail "text report has exactly seven numbered sections: got $section_count"; fi
+  section_count=$(printf '%s\n' "$text_output" | grep -Ec '^[1-8]\. ' || true)
+  if [ "$section_count" = '8' ]; then pass 'text report has exactly eight numbered sections'; else fail "text report has exactly eight numbered sections: got $section_count"; fi
 
   assert_contains "$text_output" 'Netflix：正常匿名流程' 'normal_flow has the required Chinese translation'
   assert_contains "$text_output" 'YouTube：明确地区限制' 'region_blocked has the required Chinese translation'
@@ -2848,7 +2861,11 @@ test_chinese_text_rendering() {
   assert_contains "$text_output" 'Grok：检测失败' 'failed has the required Chinese translation'
   assert_contains "$text_output" 'Claude：未检测' 'missing service keys render conservatively as not tested'
   assert_contains "$text_output" 'ASN：64496' 'text report shows the agreed ASN'
-  assert_contains "$text_output" '前缀：203.0.113.0/24' 'text report shows the routing prefix'
+  assert_contains "$text_output" 'IPv4：203.0.*.*' 'text report masks IPv4 by default'
+  assert_contains "$text_output" '前缀：203.0.*.*/24' 'text report masks routing prefix by default'
+  full_text_output=$(FULL_IP=1 COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/status-report.json")
+  assert_contains "$full_text_output" 'IPv4：203.0.113.109' 'FULL_IP=1 text report shows full IPv4'
+  assert_contains "$full_text_output" '前缀：203.0.113.0/24' 'FULL_IP=1 text report shows full routing prefix'
   assert_contains "$text_output" '组织：不一致（ipwho.is=Example Hosting LLC，rdap=Example Transit，proxycheck.io=Example Hosting LLC）' 'text report lists disagreeing organization sources'
   assert_contains "$text_output" '国家：United States（US）' 'text report shows country name and code'
   assert_contains "$text_output" '托管网络：是' 'hosting is shown as explanatory risk text'
@@ -3023,6 +3040,7 @@ test_task6_purity() {
     check_service() { : > "$NETWORK_MARKER"; return 1; }
     check_streaming_services() { : > "$NETWORK_MARKER"; return 1; }
     check_ai_services() { : > "$NETWORK_MARKER"; return 1; }
+    check_neighbors() { : > "$NETWORK_MARKER"; return 1; }
     check_dnsbl() { : > "$NETWORK_MARKER"; return 1; }
     check_ptr() { : > "$NETWORK_MARKER"; return 1; }
     check_smtp25() { : > "$NETWORK_MARKER"; return 1; }
@@ -3099,6 +3117,9 @@ run_fixture_main() {
         --argjson claude "$claude" \
         '{chatgpt:$chatgpt,gemini:$gemini,grok:$grok,claude:$claude}'
     }
+    check_neighbors() {
+      jq -cn '{source:"neighbors",subnet:"203.0.113.0/24",status:"clean",reason:"offline fixture clean",tor:{status:"ok",other_exits_count:0,sample_ips:[]},dnsbl:{status:"ok",healthy_zones:["bl.spamcop.net"],sampled_count:12,checked_count:12,listed_count:0,high_risk_listed_count:0,clean_count:12,unknown_count:0,listed_ratio:0,by_dataset:{},listed_neighbors:[]}}'
+    }
     curl() { : > "$FIXTURE_NETWORK_MARKER"; return 99; }
     dig() { : > "$FIXTURE_NETWORK_MARKER"; return 99; }
     check_service() { : > "$FIXTURE_NETWORK_MARKER"; return 99; }
@@ -3126,7 +3147,7 @@ test_task7_full_fixture_orchestration() {
   report_status=$?
   assert_status "$report_status" 0 'full fixture production orchestration exits zero'
   assert_single_json_object "$report" 'fixture full report is valid JSON'
-  assert_jq "$report" 'keys | sort | join(",")' 'ai,dnsbl,mail,meta,network,reputation,sources,streaming,summary' 'full fixture report has fixed top-level keys'
+  assert_jq "$report" 'keys | sort | join(",")' 'ai,dnsbl,mail,meta,neighbors,network,reputation,sources,streaming,summary' 'full fixture report has fixed top-level keys'
   assert_jq "$report" '.meta.version' '0.1.0' 'full report keeps the script version'
   assert_jq "$report" '.network.ipv4' '203.0.113.109' 'full report keeps discovered IPv4'
   assert_jq "$report" '.network.ipv6 == null' 'true' 'IPv6 unavailable keeps a null public address'
@@ -3203,6 +3224,7 @@ test_task7_parallel_scheduler() {
     check_smtp25() { scheduler_collector mail; }
     check_streaming_services() { scheduler_collector streaming; }
     check_ai_services() { scheduler_collector ai; }
+    check_neighbors() { scheduler_collector neighbors; }
     wait() {
       printf '%s\n' "$1" >> "$WAIT_LOG"
       builtin wait "$@"
@@ -3221,20 +3243,20 @@ test_task7_parallel_scheduler() {
   if [ "$max_active" -le 6 ]; then pass 'collector scheduler never exceeds six active jobs'; else fail "collector scheduler never exceeds six active jobs: got $max_active"; fi
   if [ "$max_active" -gt 1 ]; then pass 'collector scheduler runs more than one job concurrently'; else fail "collector scheduler runs more than one job concurrently: got $max_active"; fi
   result_count=$(find "$tmp/run/results" -type f -name '*.json' | wc -l | tr -d ' ')
-  if [ "$result_count" = '11' ]; then pass 'scheduler writes exactly the eleven expected result files'; else fail "scheduler writes exactly the eleven expected result files: got $result_count"; fi
-  for expected_name in ipwho ripe cymru rdap proxycheck tor_project ptr dnsbl mail streaming ai; do
+  if [ "$result_count" = '12' ]; then pass 'scheduler writes exactly the twelve expected result files'; else fail "scheduler writes exactly the twelve expected result files: got $result_count"; fi
+  for expected_name in ipwho ripe cymru rdap proxycheck tor_project ptr dnsbl mail streaming ai neighbors; do
     invocation_count=$(grep -Fxc "$expected_name" "$tmp/state/invocations" || true)
     if [ "$invocation_count" = '1' ]; then pass "collector $expected_name runs exactly once"; else fail "collector $expected_name runs exactly once: got $invocation_count"; fi
     if [ -f "$tmp/run/results/$expected_name.json" ]; then pass "collector $expected_name owns its expected result file"; else fail "collector $expected_name owns its expected result file"; fi
   done
   wait_count=$(wc -l < "$tmp/state/waits" | tr -d ' ')
-  if [ "$wait_count" = '11' ]; then pass 'scheduler waits and reaps every collector PID'; else fail "scheduler waits and reaps every collector PID: got $wait_count"; fi
+  if [ "$wait_count" = '12' ]; then pass 'scheduler waits and reaps every collector PID'; else fail "scheduler waits and reaps every collector PID: got $wait_count"; fi
   sort -u "$tmp/state/launched-pids" > "$tmp/state/launched-pids.unique"
   sort -u "$tmp/state/accounted-pids" > "$tmp/state/accounted-pids.unique"
   launched_pid_count=$(wc -l < "$tmp/state/launched-pids.unique" | tr -d ' ')
   accounted_pid_count=$(wc -l < "$tmp/state/accounted-pids.unique" | tr -d ' ')
-  if [ "$launched_pid_count" = '11' ]; then pass 'normal scheduler records eleven unique launched PIDs'; else fail "normal scheduler records eleven unique launched PIDs: got $launched_pid_count"; fi
-  if [ "$accounted_pid_count" = '11' ]; then pass 'normal scheduler records eleven unique accounted PIDs'; else fail "normal scheduler records eleven unique accounted PIDs: got $accounted_pid_count"; fi
+  if [ "$launched_pid_count" = '12' ]; then pass 'normal scheduler records twelve unique launched PIDs'; else fail "normal scheduler records twelve unique launched PIDs: got $launched_pid_count"; fi
+  if [ "$accounted_pid_count" = '12' ]; then pass 'normal scheduler records twelve unique accounted PIDs'; else fail "normal scheduler records twelve unique accounted PIDs: got $accounted_pid_count"; fi
   if cmp -s "$tmp/state/launched-pids.unique" "$tmp/state/accounted-pids.unique"; then pass 'normal scheduler launched and accounted PID sets are identical'; else fail 'normal scheduler launched and accounted PID sets are identical'; fi
   rm -rf "$tmp"
 }
@@ -3258,6 +3280,7 @@ test_task7_result_normalization_and_continuation() {
       sleep 0.02
       jq -cn '{chatgpt:{service:"chatgpt",status:"failed",http_code:0,final_url:"",reason:"fixture"},gemini:{service:"gemini",status:"failed",http_code:0,final_url:"",reason:"fixture"},grok:{service:"grok",status:"failed",http_code:0,final_url:"",reason:"fixture"},claude:{service:"claude",status:"failed",http_code:0,final_url:"",reason:"fixture"}}'
     }
+    check_neighbors() { printf 'broken-neighbors\n'; }
     run_parallel_collectors '203.0.113.109'
     validate_all_result_files
   )
@@ -3274,7 +3297,7 @@ test_task7_result_normalization_and_continuation() {
   assert_jq "$(cat "$tmp/run/results/mail.json" 2>/dev/null)" '.status' 'untested' 'empty mail collector remains represented'
   assert_jq "$(cat "$tmp/run/results/streaming.json" 2>/dev/null)" '[.netflix.status,.youtube.status] | join(",")' 'failed,failed' 'invalid streaming aggregate keeps both services represented'
   assert_jq "$(cat "$tmp/run/results/ai.json" 2>/dev/null)" 'keys | sort | join(",")' 'chatgpt,claude,gemini,grok' 'second-batch AI collector completes after first-batch failure'
-  for normalized_name in ipwho ripe cymru rdap proxycheck tor_project ptr dnsbl mail streaming ai; do
+  for normalized_name in ipwho ripe cymru rdap proxycheck tor_project ptr dnsbl mail streaming ai neighbors; do
     expected_type=object
     [ "$normalized_name" = 'dnsbl' ] && expected_type=array
     if jq -e -s --arg expected "$expected_type" 'length == 1 and (.[0] | type) == $expected' "$tmp/run/results/$normalized_name.json" >/dev/null 2>&1; then
@@ -3606,7 +3629,7 @@ test_task7_main_json_text_fatal_and_renderer_paths() {
   assert_contains "$text_output" 'IP 质量检测报告' 'text main path selects the Chinese renderer'
   assert_contains "$text_output" '综合评级：良好' 'text main path renders the computed grade'
   assert_contains "$text_output" 'ASN：64496' 'text main path shows the discovered ASN'
-  assert_contains "$text_output" '前缀：203.0.113.0/24' 'text main path shows the routing prefix'
+  assert_contains "$text_output" '前缀：203.0.*.*/24' 'text main path masks routing prefix by default'
   assert_contains "$text_output" 'PTR：存在，正向确认（fixture.example.test）' 'text main path shows the PTR hostname'
   assert_not_contains "$text_output" '"meta"' 'text main path emits no JSON fragments'
   escape_character=$(printf '\033')
@@ -3703,6 +3726,7 @@ test_task7_signal_cancellation_and_pid_accounting() {
     check_smtp25() { cancellation_collector mail; }
     check_streaming_services() { cancellation_collector streaming; }
     check_ai_services() { cancellation_collector ai; }
+    check_neighbors() { cancellation_collector neighbors; }
     wait() {
       printf '%s\n' "$1" >> "$CANCEL_STATE/wait-attempts"
       if [ ! -e "$CANCEL_STATE/injected" ]; then
@@ -3727,7 +3751,7 @@ test_task7_signal_cancellation_and_pid_accounting() {
   )
   cancellation_status=$?
   assert_status "$cancellation_status" 130 'INT cancellation returns the signal-derived scheduler status'
-  if grep -Eq '^(ptr|dnsbl|mail|streaming|ai)$' "$tmp/state/starts"; then fail 'cancellation prevents every second-batch collector from starting'; else pass 'cancellation prevents every second-batch collector from starting'; fi
+  if grep -Eq '^(ptr|dnsbl|mail|streaming|ai|neighbors)$' "$tmp/state/starts"; then fail 'cancellation prevents every second-batch collector from starting'; else pass 'cancellation prevents every second-batch collector from starting'; fi
   first_batch_completions=$(sort -u "$tmp/state/completions" | wc -l | tr -d ' ')
   if [ "$first_batch_completions" = '6' ]; then pass 'cancellation drains every already-authorized first-batch collector to completion'; else fail "cancellation drains every already-authorized first-batch collector to completion: got $first_batch_completions"; fi
   sort -u "$tmp/state/launched-pids" > "$tmp/state/launched-pids.unique"
@@ -3783,6 +3807,7 @@ test_task7_main_stops_after_cancellation() {
     check_smtp25() { main_cancel_collector mail; }
     check_streaming_services() { main_cancel_collector streaming; }
     check_ai_services() { main_cancel_collector ai; }
+    check_neighbors() { main_cancel_collector neighbors; }
     wait() {
       if [ ! -e "$MAIN_CANCEL_STATE/injected" ]; then
         : > "$MAIN_CANCEL_STATE/injected"
@@ -3800,7 +3825,7 @@ test_task7_main_stops_after_cancellation() {
   main_cancel_status=$?
   assert_status "$main_cancel_status" 130 'main preserves signal-derived cancellation status'
   if [ ! -s "$tmp/state/stages" ]; then pass 'main does not validate aggregate report or render after cancellation'; else fail "main does not validate aggregate report or render after cancellation: got <$(cat "$tmp/state/stages")>"; fi
-  if grep -Eq '^(ptr|dnsbl|mail|streaming|ai)$' "$tmp/state/starts"; then fail 'main cancellation starts no second-batch collector'; else pass 'main cancellation starts no second-batch collector'; fi
+  if grep -Eq '^(ptr|dnsbl|mail|streaming|ai|neighbors)$' "$tmp/state/starts"; then fail 'main cancellation starts no second-batch collector'; else pass 'main cancellation starts no second-batch collector'; fi
   if [ ! -s "$tmp/stdout" ]; then pass 'cancelled main emits no partial stdout'; else fail "cancelled main emits no partial stdout: got <$(cat "$tmp/stdout")>"; fi
   rm -rf "$tmp"
 }
@@ -3834,6 +3859,7 @@ test_task7_cancellation_start_gates() {
     check_smtp25() { task7_gate_test_collector mail; }
     check_streaming_services() { task7_gate_test_collector streaming; }
     check_ai_services() { task7_gate_test_collector ai; }
+    check_neighbors() { task7_gate_test_collector neighbors; }
     handle_cancellation INT
     run_parallel_collectors '203.0.113.109'
     gate_status=$?
@@ -3876,6 +3902,7 @@ test_task7_cancellation_start_gates() {
     check_smtp25() { task7_gate_test_collector mail; }
     check_streaming_services() { task7_gate_test_collector streaming; }
     check_ai_services() { task7_gate_test_collector ai; }
+    check_neighbors() { task7_gate_test_collector neighbors; }
     run_parallel_collectors '203.0.113.109'
     gate_status=$?
     : > "$TASK7_GATE_STATE/launched"
@@ -3923,6 +3950,7 @@ test_task7_cancellation_start_gates() {
     check_smtp25() { task7_gate_test_collector mail; }
     check_streaming_services() { task7_gate_test_collector streaming; }
     check_ai_services() { task7_gate_test_collector ai; }
+    check_neighbors() { task7_gate_test_collector neighbors; }
     run_parallel_collectors '203.0.113.109'
     gate_status=$?
     : > "$TASK7_GATE_STATE/launched"
@@ -3994,6 +4022,7 @@ test_task7_preexisting_cancellation_interrupted_wait_drain() {
     check_smtp25() { prewait_collector mail; }
     check_streaming_services() { prewait_collector streaming; }
     check_ai_services() { prewait_collector ai; }
+    check_neighbors() { prewait_collector neighbors; }
     run_parallel_collectors '203.0.113.109'
     prewait_status=$?
     : > "$PREWAIT_STATE/launched"
@@ -4046,6 +4075,7 @@ test_task7_gate_setup_failure_drains_launched_wrappers() {
     check_smtp25() { gate_failure_collector mail; }
     check_streaming_services() { gate_failure_collector streaming; }
     check_ai_services() { gate_failure_collector ai; }
+    check_neighbors() { gate_failure_collector neighbors; }
     run_parallel_collectors '203.0.113.109'
     gate_failure_status=$?
     : > "$GATE_FAILURE_STATE/launched"
@@ -4100,6 +4130,7 @@ test_task7_nested_descendant_cancellation_drain() {
     check_smtp25() { printf 'mail\n' >> "$DESCENDANT_STATE/starts"; descendant_payload mail; }
     check_streaming_services() { printf 'streaming\n' >> "$DESCENDANT_STATE/starts"; descendant_payload streaming; }
     check_ai_services() { printf 'ai\n' >> "$DESCENDANT_STATE/starts"; descendant_payload ai; }
+    check_neighbors() { printf 'neighbors\n' >> "$DESCENDANT_STATE/starts"; descendant_payload neighbors; }
     wait() {
       printf '%s\n' "$1" >> "$DESCENDANT_STATE/wait-attempts"
       if [ ! -e "$DESCENDANT_STATE/injected" ]; then
@@ -4129,7 +4160,7 @@ test_task7_nested_descendant_cancellation_drain() {
   if [ -e "$tmp/state/run-dir-present-at-return" ]; then pass 'RUN_DIR remains available through coordinated scheduler drain'; else fail 'RUN_DIR remains available through coordinated scheduler drain'; fi
   descendant_run_dir=$(sed -n '1p' "$tmp/state/run-path" 2>/dev/null)
   if [ -n "$descendant_run_dir" ] && [ ! -e "$descendant_run_dir" ]; then pass 'EXIT cleanup removes RUN_DIR only after drained scheduler returns'; else fail 'EXIT cleanup removes RUN_DIR only after drained scheduler returns'; fi
-  if grep -Eq '^(ptr|dnsbl|mail|streaming|ai)$' "$tmp/state/starts"; then fail 'nested cancellation starts no second-batch collector'; else pass 'nested cancellation starts no second-batch collector'; fi
+  if grep -Eq '^(ptr|dnsbl|mail|streaming|ai|neighbors)$' "$tmp/state/starts"; then fail 'nested cancellation starts no second-batch collector'; else pass 'nested cancellation starts no second-batch collector'; fi
   sort -u "$tmp/state/launched" > "$tmp/state/launched.unique"
   sort -u "$tmp/state/accounted" > "$tmp/state/accounted.unique"
   if cmp -s "$tmp/state/launched.unique" "$tmp/state/accounted.unique"; then pass 'nested cancellation accounts every launched wrapper PID'; else fail 'nested cancellation accounts every launched wrapper PID'; fi
@@ -4879,6 +4910,398 @@ test_task7_symlink_and_nonregular_result_safety
 test_task7_parent_result_repair
 test_task7_static_orchestration_safety
 test_run_deadline_and_timeout
+test_neighbor_quality_feature() {
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ip-quality-neighbors-test.XXXXXX") || return 1
+
+  # CLI flag & bounds
+  help_out=$(bash "$SCRIPT" --help 2>&1)
+  assert_contains "$help_out" '--no-neighbors' '--help documents --no-neighbors flag'
+  if [ "$(NEIGHBORS_MODE=off neighbor_sample_size)" = '0' ]; then pass '--no-neighbors forces zero neighbor sample size'; else fail '--no-neighbors forces zero neighbor sample size'; fi
+  if [ "$(NEIGHBORS_MODE=auto NEIGHBOR_SAMPLE_SIZE=999 neighbor_sample_size)" = '32' ]; then pass 'huge neighbor sample size clamps to 32'; else fail 'huge neighbor sample size clamps to 32'; fi
+  if [ "$(NEIGHBORS_MODE=auto NEIGHBOR_SAMPLE_SIZE=bogus neighbor_sample_size)" = '12' ]; then pass 'invalid neighbor sample size falls back to 12'; else fail 'invalid neighbor sample size falls back to 12'; fi
+
+  # Deterministic /24 neighbor selection
+  selected=$(select_neighbor_ipv4s '203.0.113.109' 12)
+  selected_count=$(printf '%s\n' "$selected" | awk 'NF {c++} END {print c + 0}')
+  if [ "$selected_count" = '12' ]; then pass 'select_neighbor_ipv4s emits exact requested count'; else fail "select_neighbor_ipv4s emits exact requested count: got $selected_count"; fi
+  if printf '%s\n' "$selected" | grep -Eq '^203\.0\.113\.(0|109|255)	'; then
+    fail 'select_neighbor_ipv4s excludes self, network, and broadcast addresses'
+  else
+    pass 'select_neighbor_ipv4s excludes self, network, and broadcast addresses'
+  fi
+  assert_contains "$selected" "$(printf '203.0.113.108\tadjacent')" 'select_neighbor_ipv4s includes H-1 adjacent neighbor'
+  assert_contains "$selected" "$(printf '203.0.113.110\tadjacent')" 'select_neighbor_ipv4s includes H+1 adjacent neighbor'
+  unique_ips=$(printf '%s\n' "$selected" | awk -F '\t' '{print $1}' | sort -u | wc -l | tr -d ' ')
+  if [ "$unique_ips" = '12' ]; then pass 'select_neighbor_ipv4s emits unique IPv4 neighbors'; else fail "select_neighbor_ipv4s emits unique IPv4 neighbors: got $unique_ips"; fi
+
+  edge_selected=$(select_neighbor_ipv4s '203.0.113.1' 12)
+  edge_count=$(printf '%s\n' "$edge_selected" | awk 'NF {c++} END {print c + 0}')
+  if [ "$edge_count" = '12' ] && ! printf '%s\n' "$edge_selected" | grep -Eq '^203\.0\.113\.(0|1|255)	'; then
+    pass 'select_neighbor_ipv4s handles .1 host boundary cleanly'
+  else
+    fail 'select_neighbor_ipv4s handles .1 host boundary cleanly'
+  fi
+
+  # Tor /24 subnet scan (zero network requests)
+  printf '203.0.113.109\n203.0.113.5\n203.0.113.200\n198.51.100.9\n' > "$tmp/tor-list.txt"
+  tor_scan=$(TOR_EXIT_LIST_FILE="$tmp/tor-list.txt" scan_tor_subnet_neighbors '203.0.113.109')
+  assert_jq "$tor_scan" '.status' 'ok' 'Tor /24 scan succeeds on valid exit list'
+  assert_jq "$tor_scan" '.other_exits_count' '2' 'Tor /24 scan counts other exits in same /24 excluding self'
+  assert_jq "$tor_scan" '.sample_ips | join(",")' '203.0.113.5,203.0.113.200' 'Tor /24 scan returns same-subnet neighbor Tor IPs'
+
+  printf '<html>not a tor list</html>\n' > "$tmp/tor-bad.txt"
+  tor_bad=$(TOR_EXIT_LIST_FILE="$tmp/tor-bad.txt" scan_tor_subnet_neighbors '203.0.113.109')
+  assert_jq "$tor_bad" '.status' 'unavailable' 'Tor /24 scan rejects invalid HTML content safely'
+
+  # Skipped mode (--no-neighbors / NEIGHBOR_SAMPLE_SIZE=0) makes zero dig calls
+  : > "$tmp/skipped-dig.log"
+  skipped=$(
+    DIG_LOG="$tmp/skipped-dig.log"
+    NEIGHBORS_MODE=off
+    dig() { printf '%s\n' "$*" >> "$DIG_LOG"; return 9; }
+    check_neighbors '203.0.113.109'
+  )
+  assert_jq "$skipped" '.status' 'skipped' 'skipped neighbor check returns skipped status'
+  if [ ! -s "$tmp/skipped-dig.log" ]; then pass 'skipped neighbor check performs zero dig calls'; else fail 'skipped neighbor check performs zero dig calls'; fi
+
+  # Clean /24 (including Spamhaus PBL & Mailspike good reputation NOT counted as dirty!)
+  printf '198.51.100.9\n' > "$tmp/tor-other.txt"
+  clean_neighbors=$(
+    TOR_EXIT_LIST_FILE="$tmp/tor-other.txt"
+    NEIGHBOR_SAMPLE_SIZE=4
+    dig() {
+      query=''
+      for dig_arg in "$@"; do query=$dig_arg; done
+      if [ "$query" = '2.0.0.127.zen.spamhaus.org' ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.2 127.0.0.4 127.0.0.10
+      elif [ "${query#2.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.2
+      elif [ "${query#1.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NXDOMAIN "$query"
+      elif [ "$query" = '108.113.0.203.zen.spamhaus.org' ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.10
+      elif [ "$query" = '110.113.0.203.z.mailspike.net' ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.18
+      else
+        mock_dig_a_response NXDOMAIN "$query"
+      fi
+    }
+    check_neighbors '203.0.113.109'
+  )
+  assert_jq "$clean_neighbors" '.status' 'clean' 'clean /24 neighbors (including PBL and Mailspike good rep) classify as clean'
+  assert_jq "$clean_neighbors" '.dnsbl.checked_count' '4' 'clean neighbor check records checked count'
+  assert_jq "$clean_neighbors" '.dnsbl.listed_count' '0' 'clean neighbor check records zero listed neighbors'
+
+  # Noisy /24: 1 adjacent neighbor listed on blocklist.de (1/8 = 12.5% < 25%, low risk)
+  noisy_neighbors=$(
+    TOR_EXIT_LIST_FILE="$tmp/tor-other.txt"
+    NEIGHBOR_SAMPLE_SIZE=8
+    dig() {
+      query=''
+      for dig_arg in "$@"; do query=$dig_arg; done
+      if [ "$query" = '2.0.0.127.zen.spamhaus.org' ]; then
+        mock_dig_a_response NOERROR "$query" 127.255.255.254
+      elif [ "${query#2.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.2
+      elif [ "${query#1.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NXDOMAIN "$query"
+      elif [ "$query" = '108.113.0.203.bl.blocklist.de' ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.2
+      else
+        mock_dig_a_response NXDOMAIN "$query"
+      fi
+    }
+    check_neighbors '203.0.113.109'
+  )
+  assert_jq "$noisy_neighbors" '.status' 'noisy' 'one listed neighbor among eight classifies subnet as noisy'
+  assert_jq "$noisy_neighbors" '.dnsbl.healthy_zones | index("zen.spamhaus.org") == null' 'true' 'unhealthy Spamhaus zone is skipped during neighbor sampling'
+  assert_jq "$noisy_neighbors" '.dnsbl.listed_neighbors[0].ip' '203.0.113.108' 'noisy neighbor records dirty neighbor IP'
+  assert_jq "$noisy_neighbors" '.dnsbl.listed_neighbors[0].relation' 'adjacent' 'noisy neighbor records adjacent relation'
+  assert_jq "$noisy_neighbors" '.dnsbl.by_dataset["blocklist.de"]' '1' 'noisy neighbor records per-dataset hit distribution'
+
+  # Bad /24: >= 25% listed or >= 2 Tor exits
+  bad_neighbors=$(
+    TOR_EXIT_LIST_FILE="$tmp/tor-list.txt"
+    NEIGHBOR_SAMPLE_SIZE=4
+    dig() {
+      query=''
+      for dig_arg in "$@"; do query=$dig_arg; done
+      if [ "${query#2.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.2
+      elif [ "${query#1.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NXDOMAIN "$query"
+      elif [ "$query" = '108.113.0.203.truncate.gbudb.net' ] || [ "$query" = '110.113.0.203.bl.spamcop.net' ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.2
+      else
+        mock_dig_a_response NXDOMAIN "$query"
+      fi
+    }
+    check_neighbors '203.0.113.109'
+  )
+  assert_jq "$bad_neighbors" '.status' 'bad' 'high neighbor hit rate and multiple Tor exits classify subnet as bad'
+  assert_jq "$bad_neighbors" '.tor.other_exits_count' '2' 'bad subnet preserves Tor neighbor count'
+  assert_jq "$bad_neighbors" '.dnsbl.listed_count' '2' 'bad subnet records listed neighbor count'
+  assert_jq "$bad_neighbors" '.dnsbl.high_risk_listed_count' '1' 'bad subnet tracks high-risk listed neighbors'
+
+  # All zones unhealthy and no Tor hits -> unknown
+  unknown_neighbors=$(
+    TOR_EXIT_LIST_FILE="$tmp/tor-other.txt"
+    NEIGHBOR_SAMPLE_SIZE=4
+    dig() { return 9; }
+    check_neighbors '203.0.113.109'
+  )
+  assert_jq "$unknown_neighbors" '.status' 'unknown' 'neighbors classify as unknown when no healthy DNSBL zones exist'
+
+  # Summary stays good (advisory limitation only, per user requirement) and render_text shows section 7
+  jq --argjson nb "$bad_neighbors" '.neighbors = $nb' "$FIXTURES/report/aggregate-hosting.json" > "$tmp/agg-bad-neighbors.json"
+  nb_summary=$(build_summary "$tmp/agg-bad-neighbors.json")
+  assert_jq "$nb_summary" '.grade' 'good' 'bad neighbors do not downgrade own IP summary grade'
+  assert_jq "$nb_summary" '.limitations | any(.[]; test("坏邻居密集"))' 'true' 'bad neighbors append advisory limitation to summary'
+
+  nb_report=$(assemble_report "$tmp/agg-bad-neighbors.json")
+  printf '%s\n' "$nb_report" > "$tmp/report-bad-neighbors.json"
+  nb_text=$(COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/report-bad-neighbors.json")
+  assert_contains "$nb_text" '7. 同段邻居质量（/24）' 'text report renders section 7 for /24 neighbors'
+  assert_contains "$nb_text" '网段：203.0.*.*/24' 'text report masks neighbor subnet by default'
+  assert_contains "$nb_text" '邻居评价：较差（坏邻居密集）' 'text report renders bad neighbor label'
+  assert_contains "$nb_text" '203.0.*.* [相邻: GBUdb Truncate]' 'text report masks abnormal neighbor IP by default'
+  nb_full_text=$(FULL_IP=1 COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/report-bad-neighbors.json")
+  assert_contains "$nb_full_text" '网段：203.0.113.0/24' 'FULL_IP=1 text report shows full neighbor subnet'
+  assert_contains "$nb_full_text" '203.0.113.108 [相邻: GBUdb Truncate]' 'FULL_IP=1 text report lists full abnormal neighbor IP with relation and dataset'
+  assert_contains "$nb_text" '8. 综合结论与限制' 'text report shifts summary to section 8'
+
+  rm -rf "$tmp"
+}
+
+test_v2_enhancements() {
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ip-quality-v2-test.XXXXXX") || return 1
+
+  # 1. Case-insensitive organization consistency
+  report_base=$(assemble_report "$FIXTURES/report/aggregate-hosting.json")
+  printf '%s\n' "$report_base" | jq '
+    .sources.ipwho = {status:"ok",asn:36352,organization:"Racknerd LLC",country:"United States",country_code:"US"} |
+    .sources.rdap = {status:"ok",registrant:"RackNerd LLC",country:"US"} |
+    .sources.proxycheck.network = {asn:"AS36352",range:"203.0.113.0/24",organisation:"RackNerd LLC"}
+  ' > "$tmp/org-ci.json"
+  org_ci_text=$(COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/org-ci.json")
+  assert_contains "$org_ci_text" '组织：RackNerd LLC' 'case-only organization difference renders as consistent preferred casing'
+  assert_not_contains "$org_ci_text" '组织：不一致' 'case-only organization difference does not claim inconsistency'
+
+  printf '%s\n' "$report_base" | jq '
+    .sources.ipwho = {status:"ok",asn:36352,organization:"racknerd llc",country:"United States",country_code:"US"} |
+    .sources.rdap = {status:"ok",registrant:"RackNerd LLC",country:"US"} |
+    .sources.proxycheck.status = "error"
+  ' > "$tmp/org-ci-tie.json"
+  org_ci_tie=$(COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/org-ci-tie.json")
+  assert_contains "$org_ci_tie" '组织：RackNerd LLC' 'case-insensitive tie prefers RDAP casing'
+
+  # 2. Default IP masking (IPv4, IPv6, CIDR, IP-embedded PTR) & -f/--full-ip flag
+  printf '%s\n' "$report_base" | jq '
+    .network.ipv4 = "203.0.113.109" |
+    .network.ipv6 = "2001:db8:85a3::1" |
+    .network.ipv6_status = "ok" |
+    .reputation.ptr = {status:"ok",forward_confirmed:true,hostnames:["203-0-113-109.static.example.test"]}
+  ' > "$tmp/mask-report.json"
+  masked_text=$(FULL_IP=0 COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/mask-report.json")
+  assert_contains "$masked_text" 'IPv4：203.0.*.*' 'default masked text hides IPv4 last two octets'
+  assert_contains "$masked_text" 'IPv6：2001:db8:*:*' 'default masked text hides IPv6 trailing hextets'
+  assert_contains "$masked_text" 'PTR：存在，正向确认（203-0-*-*.static.example.test）' 'default masked text scrubs embedded IPv4 from PTR hostname'
+  assert_not_contains "$masked_text" '203.0.113.109' 'default masked text does not leak raw IPv4'
+
+  unmasked_text=$(FULL_IP=1 COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/mask-report.json")
+  assert_contains "$unmasked_text" 'IPv4：203.0.113.109' 'FULL_IP=1 shows full IPv4'
+  assert_contains "$unmasked_text" 'IPv6：2001:db8:85a3::1' 'FULL_IP=1 shows full IPv6'
+  assert_contains "$unmasked_text" 'PTR：存在，正向确认（203-0-113-109.static.example.test）' 'FULL_IP=1 shows full PTR hostname'
+
+  (
+    FULL_IP=0
+    parse_args -f && [ "$FULL_IP" -eq 1 ]
+  ) && pass '-f sets FULL_IP=1' || fail '-f sets FULL_IP=1'
+  (
+    FULL_IP=0
+    parse_args --full-ip && [ "$FULL_IP" -eq 1 ]
+  ) && pass '--full-ip sets FULL_IP=1' || fail '--full-ip sets FULL_IP=1'
+
+  # 3. Proxy option (-x/--proxy) validation, curl wiring, SMTP skip, and no credential leak
+  (
+    PROXY_URL=''
+    parse_args -x 'socks5h://127.0.0.1:1080' && [ "$PROXY_URL" = 'socks5h://127.0.0.1:1080' ]
+  ) && pass '-x accepts valid socks5h proxy URL' || fail '-x accepts valid socks5h proxy URL'
+  (
+    PROXY_URL=''
+    parse_args --proxy='http://user:secret@127.0.0.1:7890' && [ "$PROXY_URL" = 'http://user:secret@127.0.0.1:7890' ]
+  ) && pass '--proxy= accepts valid HTTP proxy URL' || fail '--proxy= accepts valid HTTP proxy URL'
+
+  bad_proxy_out=$(bash "$SCRIPT" -x 'ftp://127.0.0.1:21' 2>&1)
+  bad_proxy_status=$?
+  assert_status "$bad_proxy_status" 2 'unsupported proxy scheme exits 2'
+  assert_contains "$bad_proxy_out" '无效代理地址' 'unsupported proxy scheme prints clear error'
+
+  missing_proxy_out=$(bash "$SCRIPT" --proxy 2>&1)
+  missing_proxy_status=$?
+  assert_status "$missing_proxy_status" 2 'missing --proxy argument exits 2'
+
+  proxy_curl_args="$tmp/proxy-curl.args"
+  : > "$proxy_curl_args"
+  (
+    RUN_DIR=$tmp
+    PROXY_URL='socks5h://127.0.0.1:1080'
+    PROXY_ARGS_FILE=$proxy_curl_args
+    curl() {
+      printf '%s\n' "$@" > "$PROXY_ARGS_FILE"
+      headers_file=''; body_file=''
+      while [ "$#" -gt 0 ]; do
+        if [ "$1" = '-D' ]; then headers_file=$2; shift 2
+        elif [ "$1" = '-o' ]; then body_file=$2; shift 2
+        else shift
+        fi
+      done
+      printf 'HTTP/2 200\r\n\r\n' > "$headers_file"
+      printf '{"ok":true}' > "$body_file"
+      printf '200\thttps://example.test/\tapplication/json\n'
+    }
+    http_capture proxy_test 'https://example.test/' 4 >/dev/null
+  )
+  proxy_args_content=$(cat "$proxy_curl_args")
+  assert_contains "$proxy_args_content" '--proxy' 'http_capture passes --proxy when PROXY_URL is set'
+  assert_contains "$proxy_args_content" 'socks5h://127.0.0.1:1080' 'http_capture passes exact PROXY_URL value'
+  if grep -Fxq -- '-4' "$proxy_curl_args"; then
+    fail 'http_capture omits -4/-6 family flag when routing through proxy'
+  else
+    pass 'http_capture omits -4/-6 family flag when routing through proxy'
+  fi
+
+  rm -f "$tmp/proxy-smtp-marker"
+  proxy_smtp=$(
+    PROXY_URL='http://user:supersecret@127.0.0.1:7890'
+    SMTP_MARKER="$tmp/proxy-smtp-marker"
+    run_smtp25_handshake() { : > "$SMTP_MARKER"; return 0; }
+    check_smtp25
+  )
+  assert_jq "$proxy_smtp" '.status' 'untested' 'SMTP 25 is untested in proxy mode'
+  assert_contains "$proxy_smtp" 'proxy mode' 'SMTP 25 explains proxy mode skip'
+  if [ ! -e "$tmp/proxy-smtp-marker" ]; then pass 'SMTP 25 makes no direct TCP connection in proxy mode'; else fail 'SMTP 25 makes no direct TCP connection in proxy mode'; fi
+
+  proxy_v6=$(
+    PROXY_URL='socks5h://127.0.0.1:1080'
+    http_capture() { jq -cn '{curl_status:97,body_writer_status:0,body_status:"ok",body_bytes:0,body_limit:1024,http_code:"000",final_url:"https://api6.ipify.org?format=json",content_type:"",headers_file:"",body_file:"",error:"socks error"}'; }
+    discover_ipv6
+  )
+  assert_jq "$proxy_v6" '.status' 'unavailable' 'IPv6 discovery classifies proxy SOCKS failure as unavailable'
+
+  printf '%s\n' "$report_base" | jq '.meta.proxy_enabled = true | .mail = {source:"smtp25",host:"smtp.freesmtpservers.com",port:25,status:"untested",reason:"SMTP port 25 probe is skipped in proxy mode"}' > "$tmp/proxy-agg.json"
+  proxy_summary=$(build_summary "$tmp/proxy-agg.json")
+  assert_jq "$proxy_summary" '.limitations | any(.[]; test("代理模式"))' 'true' 'proxy mode appends SMTP skip advisory limitation'
+  proxy_report=$(assemble_report "$tmp/proxy-agg.json")
+  printf '%s\n' "$proxy_report" > "$tmp/proxy-report.json"
+  proxy_text=$(COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/proxy-report.json")
+  assert_contains "$proxy_text" '探测模式：代理出口' 'text report marks proxy mode clearly'
+  assert_contains "$proxy_text" 'SMTP 25：未测试（代理模式跳过）' 'text report marks SMTP 25 as skipped in proxy mode'
+
+  # 4. Deep Netflix (full vs originals_only vs region) and YouTube (region, CN, Premium)
+  printf 'HTTP/2 200\r\nx-originating-url: http://www.netflix.com/jp-en/title/70143836\r\n\r\n' > "$tmp/nf-jp.headers"
+  printf '<title>Watch Breaking Bad | Netflix</title><a>Join Now</a>\n' > "$tmp/nf-bb-jp.html"
+  printf '<title>Netflix</title><h1>Unlimited movies, TV shows, and more</h1>\n' > "$tmp/nf-home.html"
+  printf 'HTTP/2 200\r\nx-originating-url: http://www.netflix.com/title/70143836\r\n\r\n' > "$tmp/nf-us.headers"
+  printf '<div>Oh no! This title currently isn’t available to watch in your country.</div><h1>Breaking Bad</h1><script>{"country":"US"}</script>\n' > "$tmp/nf-bb-unavail.html"
+  printf '<div>Oh no! This title currently isn'\''t available to watch in your country.</div><h1>LEGO Ninjago</h1><script>{"country":"US"}</script>\n' > "$tmp/nf-ninjago-unavail.html"
+  printf '<title>YouTube</title><script>var x={"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you are not a bot"},"INNERTUBE_CONTEXT_GL":"US"};</script>\n' > "$tmp/yt-us-bot.html"
+  printf '<title>YouTube</title><script>var x={"playabilityStatus":{"status":"OK"},"INNERTUBE_CONTEXT_GL":"CN"};</script>\n' > "$tmp/yt-cn-ok.html"
+  printf '<title>YouTube Premium</title><script>{"INNERTUBE_CONTEXT_GL":"US"}</script><button>Try 1 month for $0</button>\n' > "$tmp/yt-prem-us.html"
+  printf '<title>YouTube Premium</title><script>{"INNERTUBE_CONTEXT_GL":"CN"}</script><p>YouTube Premium is not available in your country</p>\n' > "$tmp/yt-prem-cn.html"
+
+  nf_jp_stream=$(
+    http_capture() {
+      if [ "$2" = 'https://www.netflix.com/' ]; then
+        service_http_meta "$tmp/nf-home.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      elif [ "$2" = 'https://www.netflix.com/title/70143836' ]; then
+        service_http_meta "$tmp/nf-bb-jp.html" "$tmp/nf-jp.headers" 200 'https://www.netflix.com/jp-en/title/70143836'
+      elif [ "$2" = 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en' ]; then
+        service_http_meta "$tmp/yt-cn-ok.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      elif [ "$2" = 'https://www.youtube.com/premium?hl=en' ]; then
+        service_http_meta "$tmp/yt-prem-cn.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      else
+        service_http_meta "$tmp/nf-home.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      fi
+    }
+    check_streaming_services
+  )
+  assert_jq "$nf_jp_stream" '.netflix.status' 'normal_flow' 'Netflix JP full catalog keeps normal_flow'
+  assert_jq "$nf_jp_stream" '.netflix.catalog_access' 'full' 'Netflix JP full catalog reports full'
+  assert_jq "$nf_jp_stream" '.netflix.region' 'JP' 'Netflix JP region extracted from x-originating-url header'
+  assert_jq "$nf_jp_stream" '.youtube.status' 'normal_flow' 'YouTube CN watch page keeps normal_flow'
+  assert_jq "$nf_jp_stream" '.youtube.region' 'CN' 'YouTube CN region extracted from INNERTUBE_CONTEXT_GL'
+  assert_jq "$nf_jp_stream" '.youtube.premium_available' 'false' 'YouTube Premium unavailability detected on CN page'
+
+  nf_orig_stream=$(
+    http_capture() {
+      if [ "$2" = 'https://www.netflix.com/' ]; then
+        service_http_meta "$tmp/nf-home.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      elif [ "$2" = 'https://www.netflix.com/title/70143836' ]; then
+        service_http_meta "$tmp/nf-bb-unavail.html" "$tmp/nf-us.headers" 200 "$2"
+      elif [ "$2" = 'https://www.netflix.com/title/81280792' ]; then
+        service_http_meta "$tmp/nf-ninjago-unavail.html" "$tmp/nf-us.headers" 200 "$2"
+      elif [ "$2" = 'https://www.netflix.com/title/80018499' ]; then
+        service_http_meta "$FIXTURES/http/netflix-normal.html" "$tmp/nf-us.headers" 200 "$2"
+      elif [ "$2" = 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en' ]; then
+        service_http_meta "$tmp/yt-us-bot.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      elif [ "$2" = 'https://www.youtube.com/premium?hl=en' ]; then
+        service_http_meta "$tmp/yt-prem-us.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      fi
+    }
+    check_streaming_services
+  )
+  assert_jq "$nf_orig_stream" '.netflix.status' 'normal_flow' 'Netflix originals-only keeps normal_flow'
+  assert_jq "$nf_orig_stream" '.netflix.catalog_access' 'originals_only' 'Netflix HTTP 200 Oh-no non-originals with working Test Patterns reports originals_only'
+  assert_jq "$nf_orig_stream" '.netflix.region' 'US' 'Netflix originals-only extracts US region'
+  assert_jq "$nf_orig_stream" '.youtube.status' 'reachable_only' 'YouTube LOGIN_REQUIRED stays reachable_only'
+  assert_jq "$nf_orig_stream" '.youtube.region' 'US' 'YouTube LOGIN_REQUIRED still extracts US region'
+  assert_jq "$nf_orig_stream" '.youtube.premium_available' 'true' 'YouTube Premium availability probed alongside LOGIN_REQUIRED watch page'
+
+  printf '%s\n' "$report_base" | jq --argjson st "$nf_orig_stream" '.streaming = $st' > "$tmp/stream-orig-report.json"
+  stream_orig_text=$(COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/stream-orig-report.json")
+  assert_contains "$stream_orig_text" 'Netflix：正常匿名流程（仅自制剧，地区：US）' 'text report renders Netflix originals-only and region'
+  assert_contains "$stream_orig_text" 'YouTube：仅可达，无法确认完整功能（地区：US，Premium 可用）' 'text report renders YouTube region and Premium status'
+
+  printf '%s\n' "$report_base" | jq --argjson st "$nf_jp_stream" '.streaming = $st' > "$tmp/stream-jp-report.json"
+  stream_jp_text=$(COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/stream-jp-report.json")
+  assert_contains "$stream_jp_text" 'Netflix：正常匿名流程（全片库，地区：JP）' 'text report renders Netflix full catalog and JP region'
+  assert_contains "$stream_jp_text" 'YouTube：正常匿名流程（地区：CN/疑似送中，Premium 不可用）' 'text report highlights YouTube CN region and Premium unavailable'
+
+  # 5. Tightened SMTP 25 timeout default & ceiling
+  timeout_used_file="$tmp/smtp-timeout-used"
+  (
+    SMTP_TIMEOUT=''
+    TIMEOUT_FILE=$timeout_used_file
+    smtp_timeout_command() { printf 'mock_timeout\n'; }
+    dig() { printf '203.0.113.25\n'; }
+    mock_timeout() { printf '%s\n' "$1" > "$TIMEOUT_FILE"; return 124; }
+    run_smtp25_handshake "$tmp/t.txt" "$tmp/e.txt"
+  )
+  if [ "$(sed -n '1p' "$timeout_used_file")" = '7' ]; then
+    pass 'SMTP 25 defaults to tightened 7-second timeout'
+  else
+    fail "SMTP 25 defaults to tightened 7-second timeout: got <$(sed -n '1p' "$timeout_used_file")>"
+  fi
+  (
+    SMTP_TIMEOUT='999'
+    TIMEOUT_FILE=$timeout_used_file
+    smtp_timeout_command() { printf 'mock_timeout\n'; }
+    dig() { printf '203.0.113.25\n'; }
+    mock_timeout() { printf '%s\n' "$1" > "$TIMEOUT_FILE"; return 124; }
+    run_smtp25_handshake "$tmp/t.txt" "$tmp/e.txt"
+  )
+  if [ "$(sed -n '1p' "$timeout_used_file")" = '20' ]; then
+    pass 'SMTP 25 timeout clamps at 20-second ceiling'
+  else
+    fail "SMTP 25 timeout clamps at 20-second ceiling: got <$(sed -n '1p' "$timeout_used_file")>"
+  fi
+
+  rm -rf "$tmp"
+}
+
 test_review_fixes_regressions
+test_neighbor_quality_feature
+test_v2_enhancements
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
