@@ -234,7 +234,7 @@ test_http_capture_bounds() {
   assert_contains "$args" '--connect-timeout' 'HTTP capture sets connect timeout'
   assert_contains "$args" '--max-time' 'HTTP capture sets total timeout'
   assert_contains "$args" '--max-redirs' 'HTTP capture bounds redirects'
-  assert_contains "$args" '--retry' 'HTTP capture uses finite retry'
+  assert_contains "$args" '--retry' 'HTTP capture passes explicit curl retry option'
   assert_contains "$args" 'ip-quality-check/0.1 (+https://github.com/gchigoo/ip-quality-check)' 'HTTP capture sends safe user agent'
   assert_jq "$result" '.body_bytes' '22' 'HTTP capture records decompressed stored bytes'
 
@@ -402,7 +402,7 @@ test_numeric_limit_canonicalization() {
   if [ "$(arg_value "$tmp/curl.args" '--connect-timeout')" = '8' ]; then pass 'curl connect timeout receives canonical decimal'; else fail 'curl connect timeout receives canonical decimal'; fi
   if [ "$(arg_value "$tmp/curl.args" '--max-time')" = '9' ]; then pass 'curl total timeout receives canonical decimal'; else fail 'curl total timeout receives canonical decimal'; fi
   if [ "$(arg_value "$tmp/curl.args" '--max-redirs')" = '8' ]; then pass 'curl redirects receive canonical decimal'; else fail 'curl redirects receive canonical decimal'; fi
-  if [ "$(arg_value "$tmp/curl.args" '--retry')" = '2' ]; then pass 'curl retries receive canonical decimal'; else fail 'curl retries receive canonical decimal'; fi
+  if [ "$(arg_value "$tmp/curl.args" '--retry')" = '0' ]; then pass 'curl disables internal retry so FIFO bodies never concatenate'; else fail 'curl disables internal retry so FIFO bodies never concatenate'; fi
   assert_jq "$result" '.body_limit' '8' 'metadata body limit is canonical JSON number'
   rm -rf "$tmp"
 }
@@ -474,7 +474,7 @@ test_http_limit_overrides() {
   if [ "$(arg_value "$args_file" '--connect-timeout')" = '4' ]; then pass 'invalid connect timeout reverts to safe default'; else fail 'invalid connect timeout reverts to safe default'; fi
   if [ "$(arg_value "$args_file" '--max-time')" = '12' ]; then pass 'invalid total timeout reverts to safe default'; else fail 'invalid total timeout reverts to safe default'; fi
   if [ "$(arg_value "$args_file" '--max-redirs')" = '10' ]; then pass 'redirect override clamps to ten'; else fail 'redirect override clamps to ten'; fi
-  if [ "$(arg_value "$args_file" '--retry')" = '2' ]; then pass 'retry override clamps to finite ceiling'; else fail 'retry override clamps to finite ceiling'; fi
+  if [ "$(arg_value "$args_file" '--retry')" = '0' ]; then pass 'curl retry flag remains zero while wrapper manages bounded retries'; else fail 'curl retry flag remains zero while wrapper manages bounded retries'; fi
   assert_jq "$result" '.body_limit' '2097152' 'invalid body bound reverts to safe default'
 
   result=$(
@@ -509,7 +509,7 @@ test_http_limit_overrides() {
   if [ "$(arg_value "$tmp/curl-valid.args" '--connect-timeout')" = '9' ]; then pass 'positive connect timeout override is kept'; else fail 'positive connect timeout override is kept'; fi
   if [ "$(arg_value "$tmp/curl-valid.args" '--max-time')" = '30' ]; then pass 'positive total timeout override is kept'; else fail 'positive total timeout override is kept'; fi
   if [ "$(arg_value "$tmp/curl-valid.args" '--max-redirs')" = '3' ]; then pass 'safe redirect override is kept'; else fail 'safe redirect override is kept'; fi
-  if [ "$(arg_value "$tmp/curl-valid.args" '--retry')" = '2' ]; then pass 'safe retry override is kept'; else fail 'safe retry override is kept'; fi
+  if [ "$(arg_value "$tmp/curl-valid.args" '--retry')" = '0' ]; then pass 'valid override keeps curl internal retry disabled'; else fail 'valid override keeps curl internal retry disabled'; fi
   assert_jq "$result" '.body_limit' '32' 'positive body bound override is kept'
 
   result=$(
@@ -1764,10 +1764,10 @@ test_service_classifier_edges() {
   assert_jq "$result" '.status' 'failed' 'remaining HTTP 5xx is failed'
 
   result=$(classify_service_response netflix 0 503 'https://www.netflix.com/title/80018499' "$FIXTURES/http/normal.headers" "$FIXTURES/http/netflix-normal.html")
-  assert_jq "$result" '.status' 'normal_flow' 'strong normal markers precede the remaining 5xx rule'
+  assert_jq "$result" '.status' 'failed' 'HTTP 503 cannot be misclassified as normal flow despite brand markers'
 
   result=$(classify_service_response netflix 28 200 'https://www.netflix.com/title/80018499' "$FIXTURES/http/normal.headers" "$FIXTURES/http/netflix-normal.html")
-  assert_jq "$result" '.status' 'normal_flow' 'curl failure with a usable marked HTTP response is classified'
+  assert_jq "$result" '.status' 'failed' 'nonzero curl status fails instead of claiming normal flow'
 
   result=$(classify_service_response chatgpt 28 403 'https://chatgpt.com/' "$FIXTURES/http/normal.headers" "$FIXTURES/http/chatgpt-region.html")
   assert_jq "$result" '.status' 'region_blocked' 'curl failure with a usable regional response preserves evidence'
@@ -4454,7 +4454,7 @@ test_task7_static_orchestration_safety() {
   network_client='cu''rl'
   download_client='wg''et'
   pipe_shell='[|][[:space:]]*(ba)?sh'
-  if grep -Ei "$network_client.*$pipe_shell|$download_client.*$pipe_shell" "$SCRIPT" >/dev/null 2>&1; then
+  if grep -Ev '^[[:space:]]*#' "$SCRIPT" | grep -Ei "$network_client.*$pipe_shell|$download_client.*$pipe_shell" >/dev/null 2>&1; then
     fail 'production source contains no remote-code execution pipeline'
   else
     pass 'production source contains no remote-code execution pipeline'
@@ -4537,6 +4537,292 @@ test_run_deadline_and_timeout() {
   rm -rf "$tmp"
 }
 
+test_review_fixes_regressions() {
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ip-quality-review-fixes.XXXXXX") || return 1
+
+  # 1. PTR with modern BIND 9 EDNS0 single-semicolon comment and RFC 2317 CNAME delegation
+  result=$(
+    dig() {
+      if printf '%s\n' " $* " | grep -Fq ' -x '; then
+        printf ';; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 9001\n;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1\n\n;; OPT PSEUDOSECTION:\n; EDNS: version: 0, flags:; udp: 1232\n;; ANSWER SECTION:\n4.3.2.1.in-addr.arpa.\t1800\tIN\tPTR\tmail.example.test.\n'
+      else
+        printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 9002\n;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1\n\n;; OPT PSEUDOSECTION:\n; EDNS: version: 0, flags:; udp: 1232\n;; ANSWER SECTION:\nmail.example.test.\t300\tIN\tA\t1.2.3.4\n'
+      fi
+    }
+    check_ptr '1.2.3.4'
+  )
+  assert_jq "$result" '.status' 'ok' 'PTR NOERROR ignores single-semicolon EDNS0 diagnostic lines'
+  assert_jq "$result" '.hostnames[0]' 'mail.example.test' 'PTR NOERROR with EDNS0 extracts hostname'
+  assert_jq "$result" '.forward_confirmed' 'true' 'PTR NOERROR with EDNS0 confirms FCrDNS'
+
+  result=$(
+    dig() {
+      if printf '%s\n' " $* " | grep -Fq ' -x '; then
+        printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 9003\n;; flags: qr rd ra; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 1\n4.3.2.1.in-addr.arpa.\t300\tIN\tCNAME\t4.0/25.3.2.1.in-addr.arpa.\n4.0/25.3.2.1.in-addr.arpa.\t300\tIN\tPTR\tvps.example.test.\n'
+      else
+        printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 9004\n;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1\nvps.example.test.\t300\tIN\tA\t1.2.3.4\n'
+      fi
+    }
+    check_ptr '1.2.3.4'
+  )
+  assert_jq "$result" '.status' 'ok' 'PTR accepts RFC 2317 classless CNAME delegation'
+  assert_jq "$result" '.hostnames[0]' 'vps.example.test' 'PTR RFC 2317 extracts delegated hostname'
+  assert_jq "$result" '.forward_confirmed' 'true' 'PTR RFC 2317 supports FCrDNS'
+
+  result=$(
+    dig() {
+      printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 9005\n;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1\n5.3.2.1.in-addr.arpa.\t300\tIN\tPTR\twrong-owner.example.test.\n'
+    }
+    check_ptr '1.2.3.4'
+  )
+  assert_jq "$result" '.status' 'unknown' 'PTR rejects unrelated owner outside CNAME chain'
+
+  # 2. Spamhaus ZEN real health codes (127.0.0.2 + 127.0.0.4 + 127.0.0.10), query-error health check, and Mailspike reputation codes
+  result=$(
+    dig() {
+      query=''
+      for dig_arg in "$@"; do query=$dig_arg; done
+      if [ "$query" = '2.0.0.127.zen.spamhaus.org' ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.4 127.0.0.10 127.0.0.2
+      elif [ "${query#2.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.2
+      elif [ "${query#1.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NXDOMAIN "$query"
+      elif [ "${query%.z.mailspike.net}" != "$query" ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.18
+      else
+        mock_dig_a_response NXDOMAIN "$query"
+      fi
+    }
+    check_dnsbl '1.2.3.4'
+  )
+  assert_jq "$result" 'map(select(.operator == "Spamhaus" and .status == "clean")) | length' '3' 'Spamhaus ZEN health check accepts real 127.0.0.2/4/10 multi-answer response'
+  assert_jq "$result" 'map(select(.name == "Mailspike") | .status)[0]' 'clean' 'Mailspike good reputation code 127.0.0.18 is treated as clean'
+
+  result=$(
+    dig() {
+      query=''
+      for dig_arg in "$@"; do query=$dig_arg; done
+      if [ "$query" = '2.0.0.127.zen.spamhaus.org' ]; then
+        mock_dig_a_response NOERROR "$query" 127.255.255.254
+      elif [ "${query#2.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.2
+      elif [ "${query#1.0.0.127.}" != "$query" ]; then
+        mock_dig_a_response NXDOMAIN "$query"
+      elif [ "${query%.z.mailspike.net}" != "$query" ]; then
+        mock_dig_a_response NOERROR "$query" 127.0.0.10
+      else
+        mock_dig_a_response NXDOMAIN "$query"
+      fi
+    }
+    check_dnsbl '1.2.3.4'
+  )
+  assert_jq "$result" 'map(select(.operator == "Spamhaus" and .reason == "Spamhaus query-error response code" and (.codes | index("127.255.255.254") != null))) | length' '3' 'Spamhaus open-resolver 127.255.255.254 during health check preserves query-error diagnostic'
+  assert_jq "$result" 'map(select(.name == "Mailspike") | .status)[0]' 'listed' 'Mailspike bad reputation code 127.0.0.10 is treated as listed'
+
+  # 3. Watchdog does not leave orphan sleep holding stdout, and interrupts a blocked collector on real timeout
+  wd_start=$(date +%s)
+  wd_out=$(
+    bash -c '
+      source "$1"
+      RUN_MAX_SECONDS=10
+      init_runtime || exit 1
+      start_run_watchdog || exit 1
+      stop_run_watchdog
+      printf "watchdog-clean\n"
+    ' bash "$SCRIPT"
+  )
+  wd_end=$(date +%s)
+  wd_elapsed=$((wd_end - wd_start))
+  if [ "$wd_out" = 'watchdog-clean' ] && [ "$wd_elapsed" -lt 4 ]; then
+    pass 'stop_run_watchdog exits command substitution promptly without orphan sleep hang'
+  else
+    fail "stop_run_watchdog exits command substitution promptly without orphan sleep hang: elapsed=${wd_elapsed}s out=<$wd_out>"
+  fi
+
+  blocked_start=$(date +%s)
+  (
+    OUTPUT_MODE=json
+    COLOR_MODE=never
+    RUN_MAX_SECONDS=1
+    require_commands() { return 0; }
+    discover_ipv4() { jq -cn '{source:"fixture",status:"ok",ip:"203.0.113.109"}'; }
+    discover_ipv6() { jq -cn '{source:"fixture6",status:"unavailable"}'; }
+    collect_ipwho() { sleep 20; jq -cn '{source:"ipwho.is",status:"ok"}'; }
+    collect_ripestat() { jq -cn '{source:"ripestat",status:"ok"}'; }
+    collect_cymru() { jq -cn '{source:"team_cymru",status:"ok"}'; }
+    collect_rdap() { jq -cn '{source:"rdap",status:"ok"}'; }
+    collect_proxycheck() { jq -cn '{source:"proxycheck.io",status:"error"}'; }
+    collect_tor() { jq -cn '{source:"tor_project",status:"ok",is_tor_exit:false}'; }
+    main --json
+  ) > "$tmp/blocked-timeout.out" 2> "$tmp/blocked-timeout.err"
+  blocked_status=$?
+  blocked_end=$(date +%s)
+  blocked_elapsed=$((blocked_end - blocked_start))
+  assert_status "$blocked_status" 124 'watchdog timeout interrupts a non-cooperative blocked collector with exit 124'
+  if [ "$blocked_elapsed" -lt 6 ]; then
+    pass 'watchdog timeout interrupts blocked collector promptly'
+  else
+    fail "watchdog timeout interrupts blocked collector promptly: elapsed=${blocked_elapsed}s"
+  fi
+
+  # 4. http_capture per-attempt retry avoids FIFO body concatenation and respects retry ceiling
+  printf '0\n' > "$tmp/retry-count"
+  result=$(
+    RUN_DIR=$tmp
+    HTTP_RETRIES=2
+    RETRY_COUNT_FILE="$tmp/retry-count"
+    curl() {
+      headers_file=''; body_file=''
+      while [ "$#" -gt 0 ]; do
+        if [ "$1" = '-D' ]; then headers_file=$2; shift 2
+        elif [ "$1" = '-o' ]; then body_file=$2; shift 2
+        else shift
+        fi
+      done
+      n=$(sed -n '1p' "$RETRY_COUNT_FILE")
+      n=$((n + 1))
+      printf '%s\n' "$n" > "$RETRY_COUNT_FILE"
+      if [ "$n" -eq 1 ]; then
+        printf 'HTTP/2 503\r\ncontent-type: text/html\r\n\r\n' > "$headers_file"
+        printf '<html>transient 503 error</html>' > "$body_file"
+        printf '503\thttps://example.test/api\ttext/html\n'
+      else
+        printf 'HTTP/2 200\r\ncontent-type: application/json\r\n\r\n' > "$headers_file"
+        printf '{"ok":true}' > "$body_file"
+        printf '200\thttps://example.test/api\tapplication/json\n'
+      fi
+    }
+    http_capture retry_clean 'https://example.test/api'
+  )
+  assert_jq "$result" '.http_code' '200' 'http_capture retries transient HTTP 503 cleanly'
+  assert_jq "$result" '.body_bytes' '11' 'retried response body is not concatenated with prior 503 error body'
+  retried_body=$(cat "$(printf '%s' "$result" | jq -r '.body_file')")
+  if [ "$retried_body" = '{"ok":true}' ]; then
+    pass 'retried response stores only the final JSON payload'
+  else
+    fail "retried response stores only the final JSON payload: got <$retried_body>"
+  fi
+
+  # 5. YouTube large single-line extraction and LOGIN_REQUIRED preservation
+  awk 'BEGIN { for (i = 0; i < 2000; i++) printf "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; printf "{\"playabilityStatus\":{\"status\":\"OK\"}}\n" }' > "$tmp/yt-large.html"
+  yt_extracted=$(extract_youtube_playability_objects "$tmp/yt-large.html")
+  assert_jq "$yt_extracted" '.status' 'OK' 'O(N) YouTube extractor handles large minified HTML lines cleanly'
+
+  printf '<script>var x={"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you are not a bot"}};</script>\n' > "$tmp/yt-login-required.html"
+  printf '{"title":"YouTube Demo","author_name":"Google Developers"}\n' > "$tmp/yt-oembed-ok.json"
+  : > "$tmp/yt-login-calls.log"
+  streaming=$(
+    HTTP_LOG="$tmp/yt-login-calls.log"
+    http_capture() {
+      printf '%s|%s\n' "$1" "$2" >> "$HTTP_LOG"
+      if [ "$2" = 'https://www.netflix.com/' ]; then
+        service_http_meta "$FIXTURES/http/netflix-normal.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      elif [ "$2" = 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en' ]; then
+        service_http_meta "$tmp/yt-login-required.html" "$FIXTURES/http/normal.headers" 200 "$2"
+      else
+        service_http_meta "$tmp/yt-oembed-ok.json" "$FIXTURES/http/normal.headers" 200 "$2"
+      fi
+    }
+    check_streaming_services
+  )
+  assert_jq "$streaming" '.youtube.status' 'reachable_only' 'YouTube LOGIN_REQUIRED bot check is not masked as normal_flow via oembed'
+  if grep -Fq '/oembed' "$tmp/yt-login-calls.log"; then
+    fail 'YouTube LOGIN_REQUIRED suppresses oembed fallback'
+  else
+    pass 'YouTube LOGIN_REQUIRED suppresses oembed fallback'
+  fi
+
+  # 6. Non-2xx service response with brand keywords is not normal_flow
+  result=$(classify_service_response grok 0 403 'https://grok.com/chat' "$FIXTURES/http/normal.headers" "$FIXTURES/http/grok-normal.html")
+  assert_jq "$result" '.status' 'reachable_only' 'HTTP 403 Grok response cannot claim normal_flow'
+
+  # 7. Scoring & consistency regressions: compromised/tor average, >=4 unknown DNSBL average, leased VPS & RIPE EU/MOAS
+  for extra_avg in tor compromised; do
+    jq --arg detection "$extra_avg" '
+      .sources.tor_project.is_tor_exit = false |
+      .sources.proxycheck.detections.proxy = false |
+      .sources.proxycheck.detections.tor = false |
+      .sources.proxycheck.detections.compromised = false |
+      .sources.proxycheck.detections.vpn = false |
+      .sources.proxycheck.detections.anonymous = false |
+      .sources.proxycheck.detections.risk = 0 |
+      .sources.proxycheck.detections.confidence = 0 |
+      .sources.proxycheck.detections[$detection] = true
+    ' "$FIXTURES/report/aggregate-hosting.json" > "$tmp/avg-$extra_avg.json"
+    summary=$(build_summary "$tmp/avg-$extra_avg.json")
+    assert_jq "$summary" '.grade' 'average' "uncorroborated proxycheck $extra_avg produces average instead of good"
+  done
+
+  jq '.dnsbl |= map(.status = "unknown" | .codes = [] | .reason = "unavailable")' "$FIXTURES/report/aggregate-hosting.json" > "$tmp/all-unknown-dnsbl.json"
+  summary=$(build_summary "$tmp/all-unknown-dnsbl.json")
+  assert_jq "$summary" '.grade' 'average' 'eight unknown DNSBL datasets cannot receive good grade'
+
+  leased='{"ipwho":{"status":"ok","asn":64496,"country_code":"JP"},"ripe":{"status":"ok","asn":"64500","asns":["64500","64496"]},"cymru":{"status":"ok","asn":"64496","asns":["64496"]},"rdap":{"status":"ok","country":"US"},"proxycheck":{"status":"ok","network":{"asn":"AS64496"},"location":{"country_code":"JP"}}}'
+  result=$(assess_ownership_consistency "$leased")
+  assert_jq "$result" '.country_consistent' 'true' 'agreed geolocation sources are not marked conflicting by differing RIR RDAP registration country'
+  assert_jq "$result" '.asn_consistent' 'true' 'RIPE multi-origin asns array matches other ASN sources'
+
+  ripe_eu='{"ipwho":{"status":"ok","asn":64496,"country_code":"DE"},"ripe":{"status":"ok","asn":"64496"},"cymru":{"status":"error"},"rdap":{"status":"ok","country":"EU"},"proxycheck":{"status":"error"}}'
+  result=$(assess_ownership_consistency "$ripe_eu")
+  assert_jq "$result" '.country_consistent' 'true' 'RIPE regional placeholder EU does not create false country conflict'
+
+  # 8. Grade colors, ANSI sanitization on third-party strings, and SCRIPT_VERSION in emit_fatal_error
+  report_good=$(assemble_report "$FIXTURES/report/aggregate-hosting.json")
+  printf '%s\n' "$report_good" > "$tmp/color-good.json"
+  colored_good=$(COLOR_MODE=always OUTPUT_MODE=text render_text "$tmp/color-good.json")
+  assert_contains "$colored_good" "$(printf '\033[1;32m')" 'good grade renders in green when color is enabled'
+
+  report_poor=$(assemble_report "$FIXTURES/report/aggregate-poor.json")
+  printf '%s\n' "$report_poor" > "$tmp/color-poor.json"
+  colored_poor=$(COLOR_MODE=always OUTPUT_MODE=text render_text "$tmp/color-poor.json")
+  assert_contains "$colored_poor" "$(printf '\033[1;31m')" 'poor grade renders in red when color is enabled'
+
+  jq --arg evil "$(printf '\033[31mEVIL\033[0m\r\nFAKE_LINE')" '.sources.ipwho = {status:"ok",organization:$evil,country:"Japan",country_code:"JP"}' "$tmp/color-good.json" > "$tmp/ansi-org.json"
+  sanitized_text=$(COLOR_MODE=never OUTPUT_MODE=text render_text "$tmp/ansi-org.json")
+  assert_not_contains "$sanitized_text" "$(printf '\033')" 'render_text strips ANSI escapes from untrusted third-party strings'
+  assert_contains "$sanitized_text" 'EVIL FAKE_LINE' 'render_text flattens control newlines from untrusted third-party strings'
+
+  fatal_custom=$(OUTPUT_MODE=json SCRIPT_VERSION='9.8.7' emit_fatal_error dependency_failure 2>/dev/null)
+  assert_jq "$fatal_custom" '.meta.version' '9.8.7' 'emit_fatal_error reflects SCRIPT_VERSION dynamically'
+
+  # 9. Cymru glob hardening, empty allocated field, multi-TXT longest prefix, and SMTP 550/451
+  mkdir -p "$tmp/globdir"
+  : > "$tmp/globdir/12345"
+  result=$(
+    cd "$tmp/globdir" || exit 1
+    dig() { printf '"* | 203.0.113.0/24 | US | arin | 2020-01-01"\n'; }
+    collect_cymru '203.0.113.109'
+  )
+  assert_jq "$result" '.status' 'error' 'Cymru validation rejects glob metacharacters without expanding files'
+
+  result=$(
+    dig() { printf '"64496 | 203.0.113.0/24 | US | arin | "\n'; }
+    collect_cymru '203.0.113.109'
+  )
+  assert_jq "$result" '.status' 'ok' 'Cymru collector accepts empty allocated date field'
+
+  result=$(
+    dig() {
+      printf '"64500 | 203.0.112.0/22 | US | arin | 2010-01-01"\n'
+      printf '"64496 | 203.0.113.0/24 | US | arin | 2020-01-01"\n'
+    }
+    collect_cymru '203.0.113.109'
+  )
+  assert_jq "$result" '.status' 'ok' 'Cymru collector accepts multiple valid covering/specific TXT records'
+  assert_jq "$result" '.prefix' '203.0.113.0/24' 'Cymru collector selects the most-specific prefix'
+
+  printf '220 ready\n550 client host blocked\n' > "$tmp/smtp-550.txt"
+  smtp=$(classify_smtp_transcript "$tmp/smtp-550.txt" 72)
+  assert_jq "$smtp" '.status' 'remote_rejected' 'SMTP 550 rejection is classified as remote_rejected'
+
+  printf '220 ready\n451 temporary greylist\n' > "$tmp/smtp-451.txt"
+  smtp=$(classify_smtp_transcript "$tmp/smtp-451.txt" 72)
+  assert_jq "$smtp" '.status' 'remote_rejected' 'SMTP 451 rejection is classified as remote_rejected'
+
+  rm -rf "$tmp"
+}
+
 test_help
 test_stdin_entrypoint
 test_unknown_option
@@ -4593,5 +4879,6 @@ test_task7_symlink_and_nonregular_result_safety
 test_task7_parent_result_repair
 test_task7_static_orchestration_safety
 test_run_deadline_and_timeout
+test_review_fixes_regressions
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

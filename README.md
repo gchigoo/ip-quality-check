@@ -59,7 +59,8 @@ bash ip-quality.sh --help
 | `curl` | yes | HTTP collection |
 | `jq` | yes | JSON parse / render |
 | `dig` | yes | Team Cymru, PTR, DNSBL |
-| `timeout` | optional | SMTP/25 probe is skipped if missing |
+| `link` | yes | POSIX hardlink utility (coreutils / macOS base) |
+| `timeout` / `gtimeout` | optional | SMTP/25 probe is skipped if missing |
 
 On Debian/Ubuntu: `sudo apt-get install -y curl jq dnsutils`.
 
@@ -69,7 +70,7 @@ On Debian/Ubuntu: `sudo apt-get install -y curl jq dnsutils`.
 2. **Risk attributes** — hosting, proxy, VPN, Tor, compromised, anonymous, proxycheck score, official Tor exit list.
 3. **PTR and DNSBL** — forward-confirmed PTR when possible; eight DNSBL datasets (Spamhaus SBL/CSS/XBL via ZEN, GBUdb Truncate, Mailspike, SpamCop, PSBL, blocklist.de). Unknown lists are not treated as clean.
 4. **Mail** — one safe handshake to `smtp.freesmtpservers.com:25` (banner / EHLO / QUIT only). No mail is sent.
-5. **Streaming** — Netflix and YouTube anonymous flow. YouTube falls back to official oembed when the watch page asks for a bot sign-in.
+5. **Streaming** — Netflix and YouTube anonymous flow. YouTube falls back to official oembed when the watch page lacks strong markers, while an explicit anti-bot `LOGIN_REQUIRED` check is preserved as `reachable_only`.
 6. **AI** — ChatGPT, Gemini, Grok, Claude. Status is `normal_flow`, `region_blocked`, `risk_blocked`, `reachable_only`, or `failed`.
 7. **Summary** — good / average / poor, with reasons. Hosting-only and blocked SMTP do not by themselves make the grade poor.
 

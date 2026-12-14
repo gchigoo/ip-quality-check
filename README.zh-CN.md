@@ -59,7 +59,8 @@ bash ip-quality.sh --help
 | `curl` | 是 | HTTP 采集 |
 | `jq` | 是 | JSON 解析和渲染 |
 | `dig` | 是 | Team Cymru、PTR、DNSBL |
-| `timeout` | 可选 | 没有则跳过 SMTP/25 |
+| `link` | 是 | POSIX 硬链接工具（coreutils / macOS 自带） |
+| `timeout` / `gtimeout` | 可选 | 没有则跳过 SMTP/25 |
 
 Debian/Ubuntu：`sudo apt-get install -y curl jq dnsutils`。
 
@@ -69,7 +70,7 @@ Debian/Ubuntu：`sudo apt-get install -y curl jq dnsutils`。
 2. **风险属性** — 托管、代理、VPN、Tor、受控、匿名、proxycheck 分数、Tor Project 官方出口列表。
 3. **PTR 与 DNSBL** — 能做正向确认就做；8 个 DNSBL 数据集（Spamhaus SBL/CSS/XBL 走 ZEN，以及 GBUdb Truncate、Mailspike、SpamCop、PSBL、blocklist.de）。未知不当成干净。
 4. **邮件** — 只对 `smtp.freesmtpservers.com:25` 做一次 banner / EHLO / QUIT。不发信。
-5. **流媒体** — Netflix、YouTube 的匿名流程。YouTube watch 页要求登录防机器人时，回退官方 oembed。
+5. **流媒体** — Netflix、YouTube 的匿名流程。YouTube watch 页缺少强特征时回退官方 oembed；若 watch 页明确返回防机器人 `LOGIN_REQUIRED`，则保留为 `reachable_only`。
 6. **AI** — ChatGPT、Gemini、Grok、Claude。状态为 `normal_flow`、`region_blocked`、`risk_blocked`、`reachable_only` 或 `failed`。
 7. **综合结论** — 良好 / 一般 / 较差，并给出理由。仅 Hosting、仅 25 端口被墙，不会单独打成较差。
 

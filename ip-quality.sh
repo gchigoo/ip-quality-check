@@ -37,7 +37,7 @@ HTTP_MAX_BODY_BYTES=${HTTP_MAX_BODY_BYTES:-$HTTP_MAX_BODY_BYTES_DEFAULT}
 DNS_WAIT_TIMEOUT=${DNS_WAIT_TIMEOUT:-3}
 DNS_TRIES=${DNS_TRIES:-1}
 USER_AGENT='ip-quality-check/0.1 (+https://github.com/gchigoo/ip-quality-check)'
-SERVICE_USER_AGENT='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+SERVICE_USER_AGENT='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 HTTP_BROWSER_PROFILE=${HTTP_BROWSER_PROFILE:-0}
 
 usage() {
@@ -64,6 +64,7 @@ parse_args() {
 }
 
 require_commands() {
+  local missing cmd
   missing=''
   for cmd in "$@"; do
     command -v "$cmd" >/dev/null 2>&1 || missing="$missing $cmd"
@@ -231,23 +232,44 @@ stop_run_watchdog() {
   fi
   if [ -n "$watchdog_pid" ]; then
     kill "$watchdog_pid" 2>/dev/null || true
-    wait "$watchdog_pid" 2>/dev/null || true
+    builtin wait "$watchdog_pid" 2>/dev/null || true
   fi
 }
 
+terminate_process_tree() {
+  local root_pid child_pid children
+  root_pid=${1:-}
+  case "$root_pid" in ''|*[!0-9]*) return 0 ;; esac
+  if command -v ps >/dev/null 2>&1; then
+    children=$(ps -Ao pid=,ppid= 2>/dev/null | awk -v p="$root_pid" '$2 == p {print $1}')
+    for child_pid in $children; do
+      terminate_process_tree "$child_pid"
+    done
+  fi
+  kill -TERM "$root_pid" 2>/dev/null || true
+}
+
 start_run_watchdog() {
-  local max_seconds
+  local max_seconds parent_pid
   stop_run_watchdog
   max_seconds=$(run_deadline_seconds)
   [ "$max_seconds" -gt 0 ] 2>/dev/null || return 0
   [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ] || return 1
   rm -f "$RUN_DIR/watchdog-stop" 2>/dev/null || true
+  parent_pid=$(sh -c 'echo "$PPID"')
   (
-    sleep "$max_seconds" || true
+    exec </dev/null >/dev/null 2>&1
+    sleep "$max_seconds" &
+    sleep_pid=$!
+    trap 'kill "$sleep_pid" 2>/dev/null || true; builtin wait "$sleep_pid" 2>/dev/null || true; exit 0' HUP INT TERM
+    builtin wait "$sleep_pid" 2>/dev/null || true
     [ -d "$RUN_DIR" ] || exit 0
     [ -f "$RUN_DIR/watchdog-stop" ] && [ ! -L "$RUN_DIR/watchdog-stop" ] && exit 0
     mkdir "$RUN_DIR/timed_out" 2>/dev/null || true
     record_cancellation TERM
+    if [ -n "$parent_pid" ]; then
+      kill -TERM "$parent_pid" 2>/dev/null || true
+    fi
     exit 0
   ) &
   WATCHDOG_PID=$!
@@ -266,6 +288,7 @@ main_interrupt_return() {
 }
 
 is_ipv4() {
+  local value old_ifs octet
   value=$1
   case "$value" in
     ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
@@ -278,6 +301,7 @@ is_ipv4() {
 }
 
 count_ipv6_hextets() {
+  local ipv6_side old_ifs hextet
   ipv6_side=$1
   IPV6_HEXTET_COUNT=0
   [ -z "$ipv6_side" ] && return 0
@@ -292,6 +316,7 @@ count_ipv6_hextets() {
 }
 
 is_ipv6() {
+  local value left right left_count total_count
   value=$1
   case "$value" in
     ''|*[!0-9A-Fa-f:]*) return 1 ;;
@@ -336,17 +361,20 @@ parse_rdap() {
 }
 
 parse_proxycheck() {
+  local ip file
   ip=$1 file=$2
   jq -c --arg ip "$ip" 'if .status == "ok" and .address == $ip then {source:"proxycheck.io",status:"ok",address,network,location,detections,operator,last_updated,query_time} else {source:"proxycheck.io",status:"error",error:(.message // .status // "unknown error")} end' "$file"
 }
 
 parse_tor_exit_list() {
+  local ip file hit
   ip=$1 file=$2
   if grep -Fxq "$ip" "$file"; then hit=true; else hit=false; fi
   jq -n --arg ip "$ip" --argjson hit "$hit" '{source:"tor_project",status:"ok",ip:$ip,is_tor_exit:$hit}'
 }
 
 safe_positive_integer() {
+  local value default_value ceiling
   value=$1 default_value=$2 ceiling=$3
   case "$value" in
     ''|*[!0-9]*) printf '%s\n' "$default_value"; return 0 ;;
@@ -365,6 +393,7 @@ safe_positive_integer() {
 }
 
 safe_nonnegative_integer() {
+  local value default_value ceiling
   value=$1 default_value=$2 ceiling=$3
   case "$value" in
     ''|*[!0-9]*) printf '%s\n' "$default_value"; return 0 ;;
@@ -380,6 +409,7 @@ safe_nonnegative_integer() {
 }
 
 safe_total_timeout() {
+  local requested connect_timeout total_timeout
   requested=$1 connect_timeout=$2
   connect_timeout=$(safe_positive_integer "$connect_timeout" "$HTTP_CONNECT_TIMEOUT_DEFAULT" "$HTTP_CONNECT_TIMEOUT_MAX")
   total_timeout=$(safe_positive_integer "$requested" "$HTTP_MAX_TIME_DEFAULT" "$HTTP_MAX_TIME_CEILING")
@@ -400,6 +430,7 @@ json_text_is_single_object() {
 }
 
 parse_single_object() {
+  local source_name parser_name file parser_output parser_status
   source_name=$1 parser_name=$2 file=$3
   shift 3
   if ! json_file_is_single_object "$file"; then
@@ -419,6 +450,7 @@ parse_single_object() {
 }
 
 json_error() {
+  local source_name error_status message
   source_name=$1
   error_status=$2
   message=$3
@@ -426,6 +458,7 @@ json_error() {
 }
 
 is_http_success() {
+  local meta_json
   meta_json=$1
   printf '%s' "$meta_json" | jq -e '
     type == "object" and
@@ -434,7 +467,26 @@ is_http_success() {
     (.http_code | type == "string" and test("^2[0-9][0-9]$"))' >/dev/null 2>&1
 }
 
+http_capture_is_retryable() {
+  local curl_code http_status
+  curl_code=$1
+  http_status=$2
+  case "$curl_code" in
+    18|28|52|55|56) return 0 ;;
+  esac
+  if [ "$curl_code" -eq 0 ] 2>/dev/null; then
+    case "$http_status" in
+      408|500|502|503|504) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
 http_capture() {
+  local name url ip_version headers body meta stderr_file pipe_dir pipe_file body_status_file body_writer_file capture_file
+  local ip_flag connect_timeout max_time max_redirects retries body_limit probe_limit
+  local attempt body_writer_pid curl_status wait_status body_status body_writer_status body_bytes curl_error transport_error
+  local meta_line tab_char meta_rest http_code final_url content_type
   name=$1 url=$2 ip_version=${3:-4}
   [ -n "${RUN_DIR:-}" ] || {
     json_error 'http' 'error' 'runtime is not initialized'
@@ -452,23 +504,6 @@ http_capture() {
   pipe_file="$pipe_dir/body"
   body_status_file="$RUN_DIR/http/$name.body-status"
   body_writer_file="$RUN_DIR/http/$name.body-writer-status"
-  rm -rf "$pipe_dir" 2>/dev/null || true
-  mkdir "$pipe_dir" 2>/dev/null || {
-    json_error 'http' 'error' 'cannot create HTTP body pipe directory'
-    return 1
-  }
-  mkfifo "$pipe_file" 2>/dev/null || {
-    rm -rf "$pipe_dir" 2>/dev/null || true
-    json_error 'http' 'error' 'cannot create HTTP body pipe'
-    return 1
-  }
-  for capture_file in "$headers" "$body" "$meta" "$stderr_file" "$body_status_file" "$body_writer_file"; do
-    : > "$capture_file" 2>/dev/null || {
-      rm -rf "$pipe_dir" 2>/dev/null || true
-      json_error 'http' 'error' 'cannot initialize HTTP capture file'
-      return 1
-    }
-  done
 
   case "$ip_version" in
     6) ip_flag='-6' ;;
@@ -480,77 +515,141 @@ http_capture() {
   max_redirects=$(safe_nonnegative_integer "${HTTP_MAX_REDIRECTS:-}" "$HTTP_MAX_REDIRECTS_DEFAULT" "$HTTP_MAX_REDIRECTS_CEILING")
   retries=$(safe_nonnegative_integer "${HTTP_RETRIES:-}" "$HTTP_RETRIES_DEFAULT" "$HTTP_RETRIES_CEILING")
   body_limit=$(safe_positive_integer "${HTTP_MAX_BODY_BYTES:-}" "$HTTP_MAX_BODY_BYTES_DEFAULT" "$HTTP_MAX_BODY_BYTES_CEILING")
+  probe_limit=$((body_limit + 1))
 
-  # Keep one read/write descriptor open while the reader and curl attach to the
-  # FIFO.  Both children close their inherited copy.  Closing the parent copy
-  # after curl returns gives the reader EOF even when curl failed before opening
-  # its output file.
-  exec 9<> "$pipe_file" || {
+  attempt=0
+  while :; do
     rm -rf "$pipe_dir" 2>/dev/null || true
-    json_error 'http' 'error' 'cannot open HTTP body pipe'
-    return 1
-  }
-  (
-    set +e
-    exec 8< "$pipe_file"
-    exec 9>&-
+    mkdir "$pipe_dir" 2>/dev/null || {
+      json_error 'http' 'error' 'cannot create HTTP body pipe directory'
+      return 1
+    }
+    mkfifo "$pipe_file" 2>/dev/null || {
+      rm -rf "$pipe_dir" 2>/dev/null || true
+      json_error 'http' 'error' 'cannot create HTTP body pipe'
+      return 1
+    }
+    for capture_file in "$headers" "$body" "$meta" "$stderr_file" "$body_status_file" "$body_writer_file"; do
+      : > "$capture_file" 2>/dev/null || {
+        rm -rf "$pipe_dir" 2>/dev/null || true
+        json_error 'http' 'error' 'cannot initialize HTTP capture file'
+        return 1
+      }
+    done
 
-    # Copy exactly the allowed prefix, probe one additional byte, then drain the
-    # same FIFO descriptor through EOF.  head and cat keep arbitrary bytes out
-    # of shell variables and use bounded internal buffers.
-    LC_ALL=C head -c "$body_limit" <&8 > "$body"
-    copy_status=$?
-    LC_ALL=C head -c 1 <&8 > "$pipe_dir/probe"
-    probe_status=$?
-    LC_ALL=C cat <&8 > /dev/null
-    drain_status=$?
-    exec 8<&-
+    # Keep one read/write descriptor open while the reader and curl attach to the
+    # FIFO.  Both children close their inherited copy.  Closing the parent copy
+    # after curl returns gives the reader EOF even when curl failed before opening
+    # its output file.
+    exec 9<> "$pipe_file" || {
+      rm -rf "$pipe_dir" 2>/dev/null || true
+      json_error 'http' 'error' 'cannot open HTTP body pipe'
+      return 1
+    }
+    (
+      set +e
+      exec 8< "$pipe_file"
+      exec 9>&-
 
-    if [ "$copy_status" -ne 0 ] || [ "$probe_status" -ne 0 ] || [ "$drain_status" -ne 0 ]; then
-      writer_status=74
-    elif [ -s "$pipe_dir/probe" ]; then
-      writer_status=3
+      # Read at most body_limit + 1 bytes in a single head invocation so BSD
+      # stdio buffering cannot swallow the overflow byte on a FIFO, then drain
+      # any remaining bytes through EOF.
+      LC_ALL=C head -c "$probe_limit" <&8 > "$pipe_dir/bounded"
+      copy_status=$?
+      LC_ALL=C cat <&8 > /dev/null
+      drain_status=$?
+      exec 8<&-
+
+      if [ "$copy_status" -ne 0 ] || [ "$drain_status" -ne 0 ]; then
+        writer_status=74
+      else
+        bounded_bytes=$(wc -c < "$pipe_dir/bounded" | tr -d ' ')
+        if [ "$bounded_bytes" -gt "$body_limit" ] 2>/dev/null; then
+          if LC_ALL=C head -c "$body_limit" < "$pipe_dir/bounded" > "$body"; then
+            writer_status=3
+          else
+            writer_status=74
+          fi
+        else
+          if mv -f "$pipe_dir/bounded" "$body" 2>/dev/null; then
+            writer_status=0
+          else
+            writer_status=74
+          fi
+        fi
+      fi
+      case "$writer_status" in
+        0) printf 'ok\n' > "$body_status_file" ;;
+        3) printf 'too_large\n' > "$body_status_file" ;;
+        *) printf 'error\n' > "$body_status_file" ;;
+      esac
+      printf '%s\n' "$writer_status" > "$body_writer_file"
+      exit "$writer_status"
+    ) &
+    body_writer_pid=$!
+
+    # Retries are managed per-attempt in http_capture with --retry 0 so a
+    # transient error body is never concatenated onto the retried response FIFO.
+    if [ "${HTTP_BROWSER_PROFILE:-0}" = '1' ]; then
+      curl "$ip_flag" -sS -L --compressed \
+        --connect-timeout "$connect_timeout" --max-time "$max_time" \
+        --max-redirs "$max_redirects" --retry 0 \
+        -A "$USER_AGENT" \
+        -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7' \
+        -H 'Accept-Language: en-US,en;q=0.9' \
+        -H 'Upgrade-Insecure-Requests: 1' \
+        -D "$headers" -o "$pipe_file" \
+        -w '%{http_code}\t%{url_effective}\t%{content_type}\n' "$url" > "$meta" 2> "$stderr_file" 9>&-
     else
-      writer_status=0
+      curl "$ip_flag" -sS -L --compressed \
+        --connect-timeout "$connect_timeout" --max-time "$max_time" \
+        --max-redirs "$max_redirects" --retry 0 \
+        -A "$USER_AGENT" -H 'Accept-Language: en-US,en;q=0.5' \
+        -D "$headers" -o "$pipe_file" \
+        -w '%{http_code}\t%{url_effective}\t%{content_type}\n' "$url" > "$meta" 2> "$stderr_file" 9>&-
     fi
-    case "$writer_status" in
-      0) printf 'ok\n' > "$body_status_file" ;;
-      3) printf 'too_large\n' > "$body_status_file" ;;
-      *) printf 'error\n' > "$body_status_file" ;;
+    curl_status=$?
+    exec 9>&-
+    wait "$body_writer_pid" 2>/dev/null
+    wait_status=$?
+    rm -rf "$pipe_dir" 2>/dev/null || true
+
+    body_status=$(sed -n '1p' "$body_status_file")
+    body_writer_status=$(sed -n '1p' "$body_writer_file")
+    [ -n "$body_writer_status" ] || body_writer_status=$wait_status
+    [ -n "$body_status" ] || body_status='error'
+    http_code=''
+    final_url=''
+    content_type=''
+    meta_line=$(sed -n '1p' "$meta")
+    tab_char=$(printf '\t')
+    case "$meta_line" in
+      *"$tab_char"*"$tab_char"*)
+        http_code=${meta_line%%"$tab_char"*}
+        meta_rest=${meta_line#*"$tab_char"}
+        final_url=${meta_rest%%"$tab_char"*}
+        content_type=${meta_rest#*"$tab_char"}
+        ;;
+      *"$tab_char"*)
+        http_code=${meta_line%%"$tab_char"*}
+        final_url=${meta_line#*"$tab_char"}
+        ;;
+      *)
+        http_code=$meta_line
+        ;;
     esac
-    printf '%s\n' "$writer_status" > "$body_writer_file"
-    exit "$writer_status"
-  ) &
-  body_writer_pid=$!
 
-  if [ "${HTTP_BROWSER_PROFILE:-0}" = '1' ]; then
-    curl "$ip_flag" -sS -L --compressed \
-      --connect-timeout "$connect_timeout" --max-time "$max_time" \
-      --max-redirs "$max_redirects" --retry "$retries" --retry-delay 1 \
-      -A "$USER_AGENT" \
-      -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7' \
-      -H 'Accept-Language: en-US,en;q=0.9' \
-      -H 'Upgrade-Insecure-Requests: 1' \
-      -D "$headers" -o "$pipe_file" \
-      -w '%{http_code}\t%{url_effective}\t%{content_type}\n' "$url" > "$meta" 2> "$stderr_file" 9>&-
-  else
-    curl "$ip_flag" -sS -L --compressed \
-      --connect-timeout "$connect_timeout" --max-time "$max_time" \
-      --max-redirs "$max_redirects" --retry "$retries" --retry-delay 1 \
-      -A "$USER_AGENT" -H 'Accept-Language: en-US,en;q=0.5' \
-      -D "$headers" -o "$pipe_file" \
-      -w '%{http_code}\t%{url_effective}\t%{content_type}\n' "$url" > "$meta" 2> "$stderr_file" 9>&-
-  fi
-  curl_status=$?
-  exec 9>&-
-  wait "$body_writer_pid" 2>/dev/null
-  wait_status=$?
-  rm -rf "$pipe_dir" 2>/dev/null || true
+    if [ "$attempt" -lt "$retries" ] &&
+       [ "$body_status" != 'too_large' ] &&
+       ! cancellation_requested &&
+       http_capture_is_retryable "$curl_status" "${http_code:-000}"; then
+      attempt=$((attempt + 1))
+      sleep 1
+      continue
+    fi
+    break
+  done
 
-  body_status=$(sed -n '1p' "$body_status_file")
-  body_writer_status=$(sed -n '1p' "$body_writer_file")
-  [ -n "$body_writer_status" ] || body_writer_status=$wait_status
-  [ -n "$body_status" ] || body_status='error'
   body_bytes=$(wc -c < "$body" | tr -d ' ')
   curl_error=$(tr -d '\000-\010\013\014\016-\037\177' < "$stderr_file")
   if [ "$body_status" = 'too_large' ]; then
@@ -558,13 +657,6 @@ http_capture() {
   else
     transport_error=$curl_error
   fi
-  http_code=''
-  final_url=''
-  content_type=''
-  old_ifs=$IFS
-  IFS="$(printf '\t')"
-  read -r http_code final_url content_type < "$meta" || true
-  IFS=$old_ifs
   jq -n \
     --argjson curl_status "$curl_status" \
     --argjson body_writer_status "$body_writer_status" \
@@ -578,6 +670,13 @@ http_capture() {
     --arg body "$body" \
     --arg error "$transport_error" \
     '{curl_status:$curl_status,body_writer_status:$body_writer_status,body_status:$body_status,body_bytes:$body_bytes,body_limit:$body_limit,http_code:$http_code,final_url:$final_url,content_type:$content_type,headers_file:$headers,body_file:$body,error:(if $error == "" then null else $error end)}'
+}
+
+service_temp_dir() {
+  local base_dir
+  base_dir=${RUN_DIR:-${TMPDIR:-/tmp}}
+  [ -d "$base_dir" ] || base_dir=${TMPDIR:-/tmp}
+  mktemp -d "$base_dir/ip-quality-svc.XXXXXX"
 }
 
 service_url_host() {
@@ -771,7 +870,7 @@ service_classification_result() {
     [1-5][0-9][0-9]) numeric_code=$http_code ;;
     *) numeric_code=0 ;;
   esac
-  safe_url=$(sanitize_service_final_url "$final_url" "$result_status")
+  safe_url=$(sanitize_service_final_url "$final_url")
   jq -cn \
     --arg service "$service_name" \
     --arg status "$result_status" \
@@ -853,46 +952,47 @@ extract_youtube_playability_objects() {
       target = "\"playabilityStatus\""
       target_length = length(target)
       mode = 0
-      window = ""
     }
     {
-      text = $0 "\n"
-      for (i = 1; i <= length(text); i++) {
-        character = substr(text, i, 1)
+      rest = $0 "\n"
+      while (length(rest) > 0) {
         if (mode == 0) {
-          window = window character
-          if (length(window) > target_length) {
-            window = substr(window, length(window) - target_length + 1)
-          }
-          if (window == target) {
-            mode = 1
-            window = ""
-          }
-        } else if (mode == 1) {
-          if (character ~ /[[:space:]]/) {
-            continue
-          }
-          if (character == ":") {
+          pos = index(rest, target)
+          if (pos == 0) break
+          rest = substr(rest, pos + target_length)
+          mode = 1
+          continue
+        }
+        if (mode == 1) {
+          sub(/^[[:space:]]+/, "", rest)
+          if (length(rest) == 0) break
+          if (substr(rest, 1, 1) == ":") {
+            rest = substr(rest, 2)
             mode = 2
           } else {
             mode = 0
-            window = ""
           }
-        } else if (mode == 2) {
-          if (character ~ /[[:space:]]/) {
-            continue
-          }
-          if (character == "{") {
+          continue
+        }
+        if (mode == 2) {
+          sub(/^[[:space:]]+/, "", rest)
+          if (length(rest) == 0) break
+          if (substr(rest, 1, 1) == "{") {
             object = "{"
             depth = 1
             in_string = 0
             escaped = 0
+            rest = substr(rest, 2)
             mode = 3
           } else {
             mode = 0
-            window = ""
           }
-        } else {
+          continue
+        }
+        rest_len = length(rest)
+        consumed = rest_len
+        for (i = 1; i <= rest_len; i++) {
+          character = substr(rest, i, 1)
           object = object character
           if (in_string) {
             if (escaped) {
@@ -912,10 +1012,12 @@ extract_youtube_playability_objects() {
               print object
               object = ""
               mode = 0
-              window = ""
+              consumed = i
+              break
             }
           }
         }
+        rest = substr(rest, consumed + 1)
       }
     }
   ' "$1" 2>/dev/null
@@ -1064,57 +1166,66 @@ classify_service_response() {
       ;;
   esac
 
-  case "$service_name" in
-    netflix)
-      if file_contains_ci "$body_file" 'Unlimited movies' ||
-         { file_contains_ci "$body_file" 'Watch Test Patterns' && file_phrase_count_at_least "$body_file" 'Test Patterns' 2; }; then
-        service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Netflix anonymous-flow markers'
-        return 0
-      fi
-      ;;
-    youtube)
-      if youtube_oembed_is_available "$body_file"; then
-        service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'YouTube oembed metadata is available'
-        return 0
-      fi
-      if [ -n "$youtube_playability" ] &&
-         printf '%s' "$youtube_playability" | jq -e '.status == "OK"' >/dev/null 2>&1; then
-        service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong YouTube playable-video markers'
-        return 0
-      fi
-      if [ -n "$youtube_playability" ] &&
-         printf '%s' "$youtube_playability" | jq -e '.status == "LOGIN_REQUIRED"' >/dev/null 2>&1; then
-        service_classification_result "$service_name" reachable_only "$http_code" "$final_url" 'YouTube requires sign-in to confirm this is not a bot'
-        return 0
-      fi
-      ;;
-    chatgpt)
-      if file_contains_ci "$body_file" 'ChatGPT' &&
-         { file_contains_ci "$body_file" 'Ready when you are' || file_contains_ci "$body_file" 'Log in' || file_contains_ci "$body_file" 'Sign up for free' || file_contains_ci "$body_file" 'Ask anything' || file_contains_ci "$body_file" 'New chat'; }; then
-        service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong ChatGPT anonymous-flow markers'
-        return 0
-      fi
-      ;;
-    gemini)
-      if file_contains_ci "$body_file" 'Gemini' &&
-         { file_contains_ci "$body_file" 'Ask Gemini' || file_contains_ci "$body_file" 'Enter a prompt' || file_contains_ci "$body_file" 'Sign in'; }; then
-        service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Gemini app-flow markers'
-        return 0
-      fi
-      ;;
-    grok)
-      if file_contains_ci "$body_file" 'Grok' &&
-         { file_contains_ci "$body_file" 'What do you want to know?' || file_contains_ci "$body_file" 'og:title' || file_contains_ci "$body_file" 'Sign in' || file_contains_ci "$body_file" 'Log in'; }; then
-        service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Grok anonymous-flow markers'
-        return 0
-      fi
-      ;;
-    claude)
-      if { file_contains_ci "$body_file" 'Claude' || file_contains_ci "$body_file" 'Anthropic'; } &&
-         { file_contains_ci "$body_file" 'Continue with Google' || file_contains_ci "$body_file" 'Continue with email' || file_contains_ci "$body_file" 'Continue with SSO' || file_contains_ci "$body_file" 'Sign in' || file_contains_ci "$body_file" 'Log in'; }; then
-        service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Claude anonymous-flow markers'
-        return 0
-      fi
+  if [ "$canonical_curl_status" -ne 0 ]; then
+    service_classification_result "$service_name" failed "$http_code" "$final_url" "HTTP transport failed (exit $canonical_curl_status)"
+    return 0
+  fi
+
+  case "$http_code" in
+    2??)
+      case "$service_name" in
+        netflix)
+          if file_contains_ci "$body_file" 'Unlimited movies' ||
+             { file_contains_ci "$body_file" 'Watch Test Patterns' && file_phrase_count_at_least "$body_file" 'Test Patterns' 2; }; then
+            service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Netflix anonymous-flow markers'
+            return 0
+          fi
+          ;;
+        youtube)
+          if youtube_oembed_is_available "$body_file"; then
+            service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'YouTube oembed metadata is available'
+            return 0
+          fi
+          if [ -n "$youtube_playability" ] &&
+             printf '%s' "$youtube_playability" | jq -e '.status == "OK"' >/dev/null 2>&1; then
+            service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong YouTube playable-video markers'
+            return 0
+          fi
+          if [ -n "$youtube_playability" ] &&
+             printf '%s' "$youtube_playability" | jq -e '.status == "LOGIN_REQUIRED"' >/dev/null 2>&1; then
+            service_classification_result "$service_name" reachable_only "$http_code" "$final_url" 'YouTube requires sign-in to confirm this is not a bot'
+            return 0
+          fi
+          ;;
+        chatgpt)
+          if file_contains_ci "$body_file" 'ChatGPT' &&
+             { file_contains_ci "$body_file" 'Ready when you are' || file_contains_ci "$body_file" 'Log in' || file_contains_ci "$body_file" 'Sign up for free' || file_contains_ci "$body_file" 'Ask anything' || file_contains_ci "$body_file" 'New chat'; }; then
+            service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong ChatGPT anonymous-flow markers'
+            return 0
+          fi
+          ;;
+        gemini)
+          if file_contains_ci "$body_file" 'Gemini' &&
+             { file_contains_ci "$body_file" 'Ask Gemini' || file_contains_ci "$body_file" 'Enter a prompt' || file_contains_ci "$body_file" 'Sign in'; }; then
+            service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Gemini app-flow markers'
+            return 0
+          fi
+          ;;
+        grok)
+          if file_contains_ci "$body_file" 'Grok' &&
+             { file_contains_ci "$body_file" 'What do you want to know?' || file_contains_ci "$body_file" 'og:title' || file_contains_ci "$body_file" 'Sign in' || file_contains_ci "$body_file" 'Log in'; }; then
+            service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Grok anonymous-flow markers'
+            return 0
+          fi
+          ;;
+        claude)
+          if { file_contains_ci "$body_file" 'Claude' || file_contains_ci "$body_file" 'Anthropic'; } &&
+             { file_contains_ci "$body_file" 'Continue with Google' || file_contains_ci "$body_file" 'Continue with email' || file_contains_ci "$body_file" 'Continue with SSO' || file_contains_ci "$body_file" 'Sign in' || file_contains_ci "$body_file" 'Log in'; }; then
+            service_classification_result "$service_name" normal_flow "$http_code" "$final_url" 'strong Claude anonymous-flow markers'
+            return 0
+          fi
+          ;;
+      esac
       ;;
   esac
 
@@ -1278,48 +1389,138 @@ select_service_fallback_result() {
 }
 
 check_streaming_services() {
-  local netflix youtube netflix_status netflix_fallback youtube_status youtube_fallback
-  netflix=$(check_service netflix 'https://www.netflix.com/')
-  netflix=$(normalize_service_result netflix "$netflix")
-  netflix_status=$(service_result_status netflix "$netflix")
-  case "$netflix_status" in
-    reachable_only|failed)
-      netflix_fallback=$(check_service netflix 'https://www.netflix.com/title/80018499')
-      netflix_fallback=$(normalize_service_result netflix "$netflix_fallback")
-      netflix=$(select_service_fallback_result netflix "$netflix" "$netflix_fallback")
-      ;;
-  esac
-  youtube=$(check_service youtube 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en')
-  youtube=$(normalize_service_result youtube "$youtube")
-  youtube_status=$(service_result_status youtube "$youtube")
-  case "$youtube_status" in
-    reachable_only|failed)
-      youtube_fallback=$(check_service youtube 'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=M7lc1UVf-VE&format=json')
-      youtube_fallback=$(normalize_service_result youtube "$youtube_fallback")
-      youtube=$(select_service_fallback_result youtube "$youtube" "$youtube_fallback")
-      ;;
-  esac
+  local svc_dir netflix youtube netflix_pid youtube_pid netflix_status netflix_fallback youtube_status youtube_reason youtube_fallback
+  svc_dir=$(service_temp_dir) || svc_dir=''
+  if [ -n "$svc_dir" ]; then
+    (
+      netflix=$(check_service netflix 'https://www.netflix.com/')
+      netflix=$(normalize_service_result netflix "$netflix")
+      netflix_status=$(service_result_status netflix "$netflix")
+      case "$netflix_status" in
+        reachable_only|failed)
+          netflix_fallback=$(check_service netflix 'https://www.netflix.com/title/80018499')
+          netflix_fallback=$(normalize_service_result netflix "$netflix_fallback")
+          netflix=$(select_service_fallback_result netflix "$netflix" "$netflix_fallback")
+          ;;
+      esac
+      printf '%s\n' "$netflix" > "$svc_dir/netflix.json"
+    ) &
+    netflix_pid=$!
+    (
+      youtube=$(check_service youtube 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en')
+      youtube=$(normalize_service_result youtube "$youtube")
+      youtube_status=$(service_result_status youtube "$youtube")
+      youtube_reason=$(printf '%s' "$youtube" | jq -r '.reason // empty' 2>/dev/null)
+      case "$youtube_status" in
+        reachable_only|failed)
+          if [ "$youtube_reason" != 'YouTube requires sign-in to confirm this is not a bot' ]; then
+            youtube_fallback=$(check_service youtube 'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=M7lc1UVf-VE&format=json')
+            youtube_fallback=$(normalize_service_result youtube "$youtube_fallback")
+            youtube=$(select_service_fallback_result youtube "$youtube" "$youtube_fallback")
+          fi
+          ;;
+      esac
+      printf '%s\n' "$youtube" > "$svc_dir/youtube.json"
+    ) &
+    youtube_pid=$!
+    wait "$netflix_pid" 2>/dev/null || true
+    wait "$youtube_pid" 2>/dev/null || true
+    netflix=$(cat "$svc_dir/netflix.json" 2>/dev/null)
+    youtube=$(cat "$svc_dir/youtube.json" 2>/dev/null)
+    rm -rf "$svc_dir" 2>/dev/null || true
+    netflix=$(normalize_service_result netflix "$netflix")
+    youtube=$(normalize_service_result youtube "$youtube")
+  else
+    netflix=$(check_service netflix 'https://www.netflix.com/')
+    netflix=$(normalize_service_result netflix "$netflix")
+    netflix_status=$(service_result_status netflix "$netflix")
+    case "$netflix_status" in
+      reachable_only|failed)
+        netflix_fallback=$(check_service netflix 'https://www.netflix.com/title/80018499')
+        netflix_fallback=$(normalize_service_result netflix "$netflix_fallback")
+        netflix=$(select_service_fallback_result netflix "$netflix" "$netflix_fallback")
+        ;;
+    esac
+    youtube=$(check_service youtube 'https://www.youtube.com/watch?v=M7lc1UVf-VE&hl=en')
+    youtube=$(normalize_service_result youtube "$youtube")
+    youtube_status=$(service_result_status youtube "$youtube")
+    youtube_reason=$(printf '%s' "$youtube" | jq -r '.reason // empty' 2>/dev/null)
+    case "$youtube_status" in
+      reachable_only|failed)
+        if [ "$youtube_reason" != 'YouTube requires sign-in to confirm this is not a bot' ]; then
+          youtube_fallback=$(check_service youtube 'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=M7lc1UVf-VE&format=json')
+          youtube_fallback=$(normalize_service_result youtube "$youtube_fallback")
+          youtube=$(select_service_fallback_result youtube "$youtube" "$youtube_fallback")
+        fi
+        ;;
+    esac
+  fi
   jq -cn --argjson netflix "$netflix" --argjson youtube "$youtube" '{netflix:$netflix,youtube:$youtube}'
 }
 
 check_ai_services() {
-  local chatgpt gemini grok claude claude_status claude_fallback
-  chatgpt=$(check_service chatgpt 'https://chatgpt.com/')
-  chatgpt=$(normalize_service_result chatgpt "$chatgpt")
-  gemini=$(check_service gemini 'https://gemini.google.com/app?hl=en')
-  gemini=$(normalize_service_result gemini "$gemini")
-  grok=$(check_service grok 'https://grok.com/chat')
-  grok=$(normalize_service_result grok "$grok")
-  claude=$(check_service claude 'https://claude.ai/')
-  claude=$(normalize_service_result claude "$claude")
-  claude_status=$(service_result_status claude "$claude")
-  case "$claude_status" in
-    reachable_only|failed)
-      claude_fallback=$(check_service claude 'https://claude.ai/login')
-      claude_fallback=$(normalize_service_result claude "$claude_fallback")
-      claude=$(select_service_fallback_result claude "$claude" "$claude_fallback")
-      ;;
-  esac
+  local svc_dir chatgpt gemini grok claude chatgpt_pid gemini_pid grok_pid claude_pid claude_status claude_fallback
+  svc_dir=$(service_temp_dir) || svc_dir=''
+  if [ -n "$svc_dir" ]; then
+    (
+      chatgpt=$(check_service chatgpt 'https://chatgpt.com/')
+      chatgpt=$(normalize_service_result chatgpt "$chatgpt")
+      printf '%s\n' "$chatgpt" > "$svc_dir/chatgpt.json"
+    ) &
+    chatgpt_pid=$!
+    (
+      gemini=$(check_service gemini 'https://gemini.google.com/app?hl=en')
+      gemini=$(normalize_service_result gemini "$gemini")
+      printf '%s\n' "$gemini" > "$svc_dir/gemini.json"
+    ) &
+    gemini_pid=$!
+    (
+      grok=$(check_service grok 'https://grok.com/chat')
+      grok=$(normalize_service_result grok "$grok")
+      printf '%s\n' "$grok" > "$svc_dir/grok.json"
+    ) &
+    grok_pid=$!
+    (
+      claude=$(check_service claude 'https://claude.ai/')
+      claude=$(normalize_service_result claude "$claude")
+      claude_status=$(service_result_status claude "$claude")
+      case "$claude_status" in
+        reachable_only|failed)
+          claude_fallback=$(check_service claude 'https://claude.ai/login')
+          claude_fallback=$(normalize_service_result claude "$claude_fallback")
+          claude=$(select_service_fallback_result claude "$claude" "$claude_fallback")
+          ;;
+      esac
+      printf '%s\n' "$claude" > "$svc_dir/claude.json"
+    ) &
+    claude_pid=$!
+    wait "$chatgpt_pid" 2>/dev/null || true
+    wait "$gemini_pid" 2>/dev/null || true
+    wait "$grok_pid" 2>/dev/null || true
+    wait "$claude_pid" 2>/dev/null || true
+    chatgpt=$(normalize_service_result chatgpt "$(cat "$svc_dir/chatgpt.json" 2>/dev/null)")
+    gemini=$(normalize_service_result gemini "$(cat "$svc_dir/gemini.json" 2>/dev/null)")
+    grok=$(normalize_service_result grok "$(cat "$svc_dir/grok.json" 2>/dev/null)")
+    claude=$(normalize_service_result claude "$(cat "$svc_dir/claude.json" 2>/dev/null)")
+    rm -rf "$svc_dir" 2>/dev/null || true
+  else
+    chatgpt=$(check_service chatgpt 'https://chatgpt.com/')
+    chatgpt=$(normalize_service_result chatgpt "$chatgpt")
+    gemini=$(check_service gemini 'https://gemini.google.com/app?hl=en')
+    gemini=$(normalize_service_result gemini "$gemini")
+    grok=$(check_service grok 'https://grok.com/chat')
+    grok=$(normalize_service_result grok "$grok")
+    claude=$(check_service claude 'https://claude.ai/')
+    claude=$(normalize_service_result claude "$claude")
+    claude_status=$(service_result_status claude "$claude")
+    case "$claude_status" in
+      reachable_only|failed)
+        claude_fallback=$(check_service claude 'https://claude.ai/login')
+        claude_fallback=$(normalize_service_result claude "$claude_fallback")
+        claude=$(select_service_fallback_result claude "$claude" "$claude_fallback")
+        ;;
+    esac
+  fi
   jq -cn \
     --argjson chatgpt "$chatgpt" \
     --argjson gemini "$gemini" \
@@ -1329,6 +1530,7 @@ check_ai_services() {
 }
 
 discover_ipv4() {
+  local meta_json body_file parsed ip
   meta_json=$(http_capture cloudflare_trace 'https://www.cloudflare.com/cdn-cgi/trace')
   if is_http_success "$meta_json"; then
     body_file=$(printf '%s' "$meta_json" | jq -r '.body_file')
@@ -1359,6 +1561,7 @@ discover_ipv4() {
 }
 
 discover_ipv6() {
+  local meta_json body_file ip
   meta_json=$(http_capture ipify_ipv6 'https://api6.ipify.org?format=json' 6)
   if ! json_text_is_single_object "$meta_json"; then
     json_error 'ipify_ipv6' 'error' 'invalid HTTP metadata'
@@ -1403,6 +1606,7 @@ discover_ipv6() {
 }
 
 collect_ipwho() {
+  local ip url meta_json body_file
   ip=$1
   if ! is_ipv4 "$ip"; then
     json_error 'ipwho.is' 'error' 'invalid IPv4 address'
@@ -1419,6 +1623,7 @@ collect_ipwho() {
 }
 
 collect_ripestat() {
+  local ip url meta_json body_file
   ip=$1
   if ! is_ipv4 "$ip"; then
     json_error 'ripestat' 'error' 'invalid IPv4 address'
@@ -1435,6 +1640,7 @@ collect_ripestat() {
 }
 
 is_ipv4_cidr() {
+  local cidr prefix_ip prefix_length
   cidr=$1
   case "$cidr" in
     */*) prefix_ip=${cidr%/*}; prefix_length=${cidr#*/} ;;
@@ -1446,6 +1652,7 @@ is_ipv4_cidr() {
 }
 
 validate_cymru_txt() {
+  local raw_line field_count normalized old_ifs cymru_asns cymru_prefix cymru_country cymru_registry cymru_allocated cymru_asn
   raw_line=$1
   field_count=$(printf '%s\n' "$raw_line" | awk -F '|' '{print NF}')
   [ "$field_count" -eq 5 ] || return 1
@@ -1456,7 +1663,10 @@ validate_cymru_txt() {
 $normalized
 EOF
   IFS=$old_ifs
-  [ -n "$cymru_asns" ] && [ -n "$cymru_prefix" ] && [ -n "$cymru_country" ] && [ -n "$cymru_registry" ] && [ -n "$cymru_allocated" ] || return 1
+  [ -n "$cymru_asns" ] && [ -n "$cymru_prefix" ] && [ -n "$cymru_country" ] && [ -n "$cymru_registry" ] || return 1
+  case "$cymru_asns" in
+    ''|*[!0-9\ ]*) return 1 ;;
+  esac
   for cymru_asn in $cymru_asns; do
     case "$cymru_asn" in ''|*[!0-9]*) return 1 ;; esac
   done
@@ -1464,6 +1674,7 @@ EOF
 }
 
 collect_cymru() {
+  local ip old_ifs query raw dig_status raw_line line best_line best_prefix_len current_prefix current_len invalid_found parsed
   ip=$1
   if ! is_ipv4 "$ip"; then
     json_error 'team_cymru' 'error' 'invalid IPv4 address'
@@ -1480,17 +1691,33 @@ collect_cymru() {
     json_error 'team_cymru' 'error' 'DNS query failed or returned no TXT data'
     return 0
   fi
-  line_count=$(printf '%s\n' "$raw" | awk 'NF {count++} END {print count + 0}')
-  [ "$line_count" -eq 1 ] || {
-    json_error 'team_cymru' 'error' 'DNS query returned multiple TXT records'
-    return 0
-  }
-  line=$(printf '%s\n' "$raw" | sed -n '1{s/^"//;s/"$//;p;}')
-  if ! validate_cymru_txt "$line"; then
+  best_line=''
+  best_prefix_len=-1
+  invalid_found=0
+  while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    case "$raw_line" in
+      *[[:graph:]]*) ;;
+      *) continue ;;
+    esac
+    line=$(printf '%s\n' "$raw_line" | sed 's/^"//;s/"$//')
+    if ! validate_cymru_txt "$line"; then
+      invalid_found=1
+      break
+    fi
+    current_prefix=$(printf '%s\n' "$line" | awk -F '|' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}')
+    current_len=${current_prefix#*/}
+    if [ "$current_len" -gt "$best_prefix_len" ] 2>/dev/null; then
+      best_prefix_len=$current_len
+      best_line=$line
+    fi
+  done <<EOF
+$raw
+EOF
+  if [ "$invalid_found" -ne 0 ] || [ -z "$best_line" ]; then
     json_error 'team_cymru' 'error' 'invalid TXT response'
     return 0
   fi
-  parsed=$(parse_cymru_txt "$line" 2>/dev/null)
+  parsed=$(parse_cymru_txt "$best_line" 2>/dev/null)
   if ! json_text_is_single_object "$parsed"; then
     json_error 'team_cymru' 'error' 'parser must return exactly one JSON object'
     return 0
@@ -1499,6 +1726,7 @@ collect_cymru() {
 }
 
 collect_rdap() {
+  local ip url meta_json body_file
   ip=$1
   if ! is_ipv4 "$ip"; then
     json_error 'rdap' 'error' 'invalid IPv4 address'
@@ -1515,6 +1743,7 @@ collect_rdap() {
 }
 
 collect_proxycheck() {
+  local ip url meta_json body_status_present body_status http_code body_file response_status message
   ip=$1
   if ! is_ipv4 "$ip"; then
     json_error 'proxycheck.io' 'error' 'invalid IPv4 address'
@@ -1576,6 +1805,7 @@ collect_proxycheck() {
 }
 
 validate_tor_exit_list() {
+  local file
   file=$1
   [ -s "$file" ] || return 1
   grep -Eqi '<!doctype|<html|<body' "$file" && return 1
@@ -1584,8 +1814,8 @@ validate_tor_exit_list() {
     /^[[:space:]]*$/ { next }
     {
       if ($0 !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { invalid = 1; next }
-      split($0, octets, ".")
-      if (length(octets) != 4) { invalid = 1; next }
+      count = split($0, octets, ".")
+      if (count != 4) { invalid = 1; next }
       for (i = 1; i <= 4; i++) {
         if (octets[i] < 0 || octets[i] > 255) invalid = 1
       }
@@ -1596,6 +1826,7 @@ validate_tor_exit_list() {
 }
 
 collect_tor() {
+  local ip url meta_json body_file
   ip=$1
   if ! is_ipv4 "$ip"; then
     json_error 'tor_project' 'error' 'invalid IPv4 address'
@@ -1918,8 +2149,9 @@ dnsbl_health_code_supported() {
   zone=$1
   code=$2
   case "$zone:$code" in
-    zen.spamhaus.org:127.0.0.2|zen.spamhaus.org:127.0.0.3|zen.spamhaus.org:127.0.0.4|zen.spamhaus.org:127.0.0.9|zen.spamhaus.org:127.0.0.30) return 0 ;;
-    truncate.gbudb.net:127.0.0.2|z.mailspike.net:127.0.0.2|bl.spamcop.net:127.0.0.2|psbl.surriel.com:127.0.0.2) return 0 ;;
+    zen.spamhaus.org:127.0.0.2|zen.spamhaus.org:127.0.0.3|zen.spamhaus.org:127.0.0.4|zen.spamhaus.org:127.0.0.9|zen.spamhaus.org:127.0.0.10|zen.spamhaus.org:127.0.0.11|zen.spamhaus.org:127.0.0.30) return 0 ;;
+    truncate.gbudb.net:127.0.0.2|bl.spamcop.net:127.0.0.2|psbl.surriel.com:127.0.0.2) return 0 ;;
+    z.mailspike.net:127.0.0.2|z.mailspike.net:127.0.0.10|z.mailspike.net:127.0.0.11|z.mailspike.net:127.0.0.12|z.mailspike.net:127.0.0.16|z.mailspike.net:127.0.0.17|z.mailspike.net:127.0.0.18|z.mailspike.net:127.0.0.19|z.mailspike.net:127.0.0.20) return 0 ;;
     bl.blocklist.de:127.0.0.*)
       suffix=${code##*.}
       [ "$suffix" -ge 2 ] 2>/dev/null && [ "$suffix" -le 22 ] 2>/dev/null
@@ -1930,7 +2162,7 @@ dnsbl_health_code_supported() {
 }
 
 dnsbl_zone_healthy() {
-  local zone positive negative positive_status negative_status code positive_count negative_count negative_record_count
+  local zone positive negative positive_status negative_status code positive_count negative_count negative_record_count has_listing_code
   zone=$1
   positive=$2
   negative=$3
@@ -1939,12 +2171,19 @@ dnsbl_zone_healthy() {
   [ "$positive_status" = 'NOERROR' ] || return 1
   positive_count=$(printf '%s' "$positive" | jq -r '.answers | length' 2>/dev/null) || return 1
   [ "$positive_count" -gt 0 ] 2>/dev/null || return 1
+  has_listing_code=0
   while IFS= read -r code; do
     [ -n "$code" ] || continue
     dnsbl_health_code_supported "$zone" "$code" || return 1
+    case "$zone:$code" in
+      zen.spamhaus.org:127.0.0.10|zen.spamhaus.org:127.0.0.11) ;;
+      z.mailspike.net:127.0.0.16|z.mailspike.net:127.0.0.17|z.mailspike.net:127.0.0.18|z.mailspike.net:127.0.0.19|z.mailspike.net:127.0.0.20) ;;
+      *) has_listing_code=1 ;;
+    esac
   done <<EOF
 $(printf '%s' "$positive" | jq -r '.answers[]' 2>/dev/null)
 EOF
+  [ "$has_listing_code" -eq 1 ] || return 1
   case "$negative_status" in
     NXDOMAIN|NOERROR) ;;
     *) return 1 ;;
@@ -2034,7 +2273,7 @@ dnsbl_classify_spamhaus() {
 }
 
 dnsbl_classify_single() {
-  local name operator zone weight response output_file status codes answer_count record_count code unsupported
+  local name operator zone weight response output_file status codes answer_count record_count code unsupported listed_codes listed_count
   name=$1
   operator=$2
   zone=$3
@@ -2074,6 +2313,14 @@ $(printf '%s' "$codes" | jq -r '.[]' 2>/dev/null)
 EOF
   if [ "$unsupported" = true ]; then
     dnsbl_result "$name" "$operator" "$zone" unknown "$weight" "$codes" 'unexpected DNSBL response code' >> "$output_file"
+  elif [ "$zone" = 'z.mailspike.net' ]; then
+    listed_codes=$(printf '%s' "$codes" | jq -c '[.[] | select(. == "127.0.0.2" or . == "127.0.0.10" or . == "127.0.0.11" or . == "127.0.0.12")]' 2>/dev/null) || listed_codes='[]'
+    listed_count=$(printf '%s' "$listed_codes" | jq -r 'length' 2>/dev/null) || listed_count=0
+    if [ "$listed_count" -gt 0 ] 2>/dev/null; then
+      dnsbl_result "$name" "$operator" "$zone" listed "$weight" "$listed_codes" "listed by $name" >> "$output_file"
+    else
+      dnsbl_result "$name" "$operator" "$zone" clean "$weight" '[]' '' >> "$output_file"
+    fi
   else
     dnsbl_result "$name" "$operator" "$zone" listed "$weight" "$codes" "listed by $name" >> "$output_file"
   fi
@@ -2094,8 +2341,46 @@ dnsbl_unknown_results() {
   ]'
 }
 
+check_dnsbl_zone() {
+  local zone reversed zone_output name operator weight positive negative response spamhaus_error_codes spamhaus_error_count
+  zone=$1
+  reversed=$2
+  zone_output=$3
+  case "$zone" in
+    zen.spamhaus.org) name=''; operator='Spamhaus'; weight=0 ;;
+    truncate.gbudb.net) name='GBUdb Truncate'; operator='GBUdb'; weight=5 ;;
+    z.mailspike.net) name='Mailspike'; operator='Mailspike'; weight=4 ;;
+    bl.spamcop.net) name='SpamCop'; operator='SpamCop'; weight=3 ;;
+    psbl.surriel.com) name='PSBL'; operator='PSBL'; weight=2 ;;
+    bl.blocklist.de) name='blocklist.de'; operator='blocklist.de'; weight=1 ;;
+    *) return 1 ;;
+  esac
+  positive=$(query_dns_a "2.0.0.127.$zone")
+  negative=$(query_dns_a "1.0.0.127.$zone")
+  if ! dnsbl_zone_healthy "$zone" "$positive" "$negative"; then
+    if [ "$zone" = 'zen.spamhaus.org' ]; then
+      spamhaus_error_codes=$(jq -cn --argjson pos "$positive" --argjson neg "$negative" '[($pos.answers // [])[], ($neg.answers // [])[] | select(. == "127.255.255.252" or . == "127.255.255.254" or . == "127.255.255.255")] | unique' 2>/dev/null) || spamhaus_error_codes='[]'
+      spamhaus_error_count=$(printf '%s' "$spamhaus_error_codes" | jq -r 'length' 2>/dev/null) || spamhaus_error_count=0
+      if [ "$spamhaus_error_count" -gt 0 ] 2>/dev/null; then
+        dnsbl_emit_spamhaus "$zone_output" unknown "$spamhaus_error_codes" 'Spamhaus query-error response code'
+      else
+        dnsbl_emit_spamhaus "$zone_output" unknown '[]' 'DNSBL zone health check failed'
+      fi
+    else
+      dnsbl_result "$name" "$operator" "$zone" unknown "$weight" '[]' 'DNSBL zone health check failed' >> "$zone_output"
+    fi
+    return 0
+  fi
+  response=$(query_dns_a "$reversed.$zone")
+  if [ "$zone" = 'zen.spamhaus.org' ]; then
+    dnsbl_classify_spamhaus "$response" "$zone_output"
+  else
+    dnsbl_classify_single "$name" "$operator" "$zone" "$weight" "$response" "$zone_output"
+  fi
+}
+
 check_dnsbl() {
-  local ip reversed output_file zone positive negative response name operator weight
+  local ip reversed output_file zone_dir base_dir zone idx pid pids
   ip=$1
   output_file=$(dns_temp_file) || {
     dnsbl_unknown_results 'cannot create DNSBL output temp capture file'
@@ -2114,33 +2399,31 @@ check_dnsbl() {
     return 0
   fi
   reversed=$(reverse_ipv4 "$ip")
+  base_dir=${RUN_DIR:-${TMPDIR:-/tmp}}
+  [ -d "$base_dir" ] || base_dir=${TMPDIR:-/tmp}
+  zone_dir=$(mktemp -d "$base_dir/ip-quality-dnsbl.XXXXXX" 2>/dev/null) || zone_dir=''
 
-  for zone in zen.spamhaus.org truncate.gbudb.net z.mailspike.net bl.spamcop.net psbl.surriel.com bl.blocklist.de; do
-    case "$zone" in
-      zen.spamhaus.org) name=''; operator='Spamhaus'; weight=0 ;;
-      truncate.gbudb.net) name='GBUdb Truncate'; operator='GBUdb'; weight=5 ;;
-      z.mailspike.net) name='Mailspike'; operator='Mailspike'; weight=4 ;;
-      bl.spamcop.net) name='SpamCop'; operator='SpamCop'; weight=3 ;;
-      psbl.surriel.com) name='PSBL'; operator='PSBL'; weight=2 ;;
-      bl.blocklist.de) name='blocklist.de'; operator='blocklist.de'; weight=1 ;;
-    esac
-    positive=$(query_dns_a "2.0.0.127.$zone")
-    negative=$(query_dns_a "1.0.0.127.$zone")
-    if ! dnsbl_zone_healthy "$zone" "$positive" "$negative"; then
-      if [ "$zone" = 'zen.spamhaus.org' ]; then
-        dnsbl_emit_spamhaus "$output_file" unknown '[]' 'DNSBL zone health check failed'
-      else
-        dnsbl_result "$name" "$operator" "$zone" unknown "$weight" '[]' 'DNSBL zone health check failed' >> "$output_file"
-      fi
-      continue
-    fi
-    response=$(query_dns_a "$reversed.$zone")
-    if [ "$zone" = 'zen.spamhaus.org' ]; then
-      dnsbl_classify_spamhaus "$response" "$output_file"
-    else
-      dnsbl_classify_single "$name" "$operator" "$zone" "$weight" "$response" "$output_file"
-    fi
-  done
+  if [ -n "$zone_dir" ]; then
+    idx=0
+    pids=''
+    for zone in zen.spamhaus.org truncate.gbudb.net z.mailspike.net bl.spamcop.net psbl.surriel.com bl.blocklist.de; do
+      idx=$((idx + 1))
+      : > "$zone_dir/$idx.jsonl"
+      check_dnsbl_zone "$zone" "$reversed" "$zone_dir/$idx.jsonl" &
+      pids="$pids $!"
+    done
+    for pid in $pids; do
+      wait "$pid" 2>/dev/null || true
+    done
+    for idx in 1 2 3 4 5 6; do
+      cat "$zone_dir/$idx.jsonl" >> "$output_file" 2>/dev/null || true
+    done
+    rm -rf "$zone_dir" 2>/dev/null || true
+  else
+    for zone in zen.spamhaus.org truncate.gbudb.net z.mailspike.net bl.spamcop.net psbl.surriel.com bl.blocklist.de; do
+      check_dnsbl_zone "$zone" "$reversed" "$output_file"
+    done
+  fi
   jq -s . "$output_file"
   rm -f "$output_file"
 }
@@ -2173,8 +2456,28 @@ score_dnsbl() {
     }'
 }
 
+is_reverse_zone_name() {
+  local name old_ifs label LC_ALL
+  name=$1
+  LC_ALL=C
+  [ -n "$name" ] && [ "${#name}" -le 253 ] || return 1
+  case "$name" in
+    .*|*.|*..*|*[!A-Za-z0-9./-]*) return 1 ;;
+  esac
+  old_ifs=$IFS
+  IFS=.
+  set -- $name
+  IFS=$old_ifs
+  for label in "$@"; do
+    [ -n "$label" ] && [ "${#label}" -le 63 ] || return 1
+    case "$label" in
+      -*|*-|/*|*/) return 1 ;;
+    esac
+  done
+}
+
 check_ptr() {
-  local ip file dig_status status raw_ptr_count observed_ptr_count valid_ptr_count host_file answer_line old_ifs raw_owner owner ttl rr_class rr_type raw_hostname extra_field hostname expected_owner hostnames confirmed forward_unknown response malformed_ptr
+  local ip file dig_status status raw_ptr_count observed_ptr_count valid_ptr_count host_file record_file answer_line old_ifs raw_owner owner ttl rr_class rr_type raw_hostname extra_field hostname cname_target expected_owner hostnames confirmed forward_unknown response malformed_ptr
   ip=$1
   if ! is_ipv4 "$ip"; then
     json_error 'ptr' 'error' 'invalid IPv4 address'
@@ -2216,7 +2519,13 @@ check_ptr() {
     json_error 'ptr' 'unknown' 'cannot create PTR hostname file'
     return 0
   }
+  record_file=$(dns_temp_file) || {
+    rm -f "$file" "$host_file"
+    json_error 'ptr' 'unknown' 'cannot create PTR record capture file'
+    return 0
+  }
   : > "$host_file"
+  : > "$record_file"
   malformed_ptr=false
   observed_ptr_count=0
   valid_ptr_count=0
@@ -2235,7 +2544,7 @@ $answer_line
 EOF
     IFS=$old_ifs
     [ -n "$raw_owner" ] || continue
-    case "$raw_owner" in ';;'*) continue ;; esac
+    case "$raw_owner" in ';'*) continue ;; esac
     observed_ptr_count=$((observed_ptr_count + 1))
     if [ -z "$ttl" ] || [ -z "$rr_class" ] || [ -z "$rr_type" ] ||
        [ -z "$raw_hostname" ] || [ -n "$extra_field" ]; then
@@ -2243,24 +2552,75 @@ EOF
       continue
     fi
     case "$ttl" in ''|*[!0-9]*) malformed_ptr=true; continue ;; esac
-    if [ "$rr_class" != 'IN' ] || [ "$rr_type" != 'PTR' ]; then
+    if [ "$rr_class" != 'IN' ]; then
       malformed_ptr=true
       continue
     fi
     owner=$(normalize_dns_name "$raw_owner")
-    hostname=$(normalize_dns_name "$raw_hostname")
-    if ! is_dns_hostname "$owner" || [ "$owner" != "$expected_owner" ] || ! is_dns_hostname "$hostname"; then
+    if [ "$rr_type" = 'CNAME' ]; then
+      cname_target=$(normalize_dns_name "$raw_hostname")
+      if ! is_reverse_zone_name "$owner" || ! is_reverse_zone_name "$cname_target"; then
+        malformed_ptr=true
+        continue
+      fi
+      valid_ptr_count=$((valid_ptr_count + 1))
+      printf 'CNAME\t%s\t%s\n' "$owner" "$cname_target" >> "$record_file"
+    elif [ "$rr_type" = 'PTR' ]; then
+      hostname=$(normalize_dns_name "$raw_hostname")
+      if ! is_reverse_zone_name "$owner" || ! is_dns_hostname "$hostname"; then
+        malformed_ptr=true
+        continue
+      fi
+      valid_ptr_count=$((valid_ptr_count + 1))
+      printf 'PTR\t%s\t%s\n' "$owner" "$hostname" >> "$record_file"
+    else
       malformed_ptr=true
       continue
     fi
-    valid_ptr_count=$((valid_ptr_count + 1))
-    printf '%s\n' "$hostname" >> "$host_file"
   done < "$file"
   rm -f "$file"
   if [ "$observed_ptr_count" -ne "$raw_ptr_count" ] 2>/dev/null ||
      [ "$valid_ptr_count" -ne "$raw_ptr_count" ] 2>/dev/null; then
     malformed_ptr=true
   fi
+  if [ "$malformed_ptr" = false ]; then
+    if ! LC_ALL=C awk -F '\t' -v expected="$expected_owner" '
+      $1 == "CNAME" {
+        cname_count++
+        cname_owner[cname_count] = $2
+        cname_target[cname_count] = $3
+        next
+      }
+      $1 == "PTR" {
+        ptr_count++
+        ptr_owner[ptr_count] = $2
+        ptr_host[ptr_count] = $3
+      }
+      END {
+        allowed[expected] = 1
+        changed = 1
+        while (changed) {
+          changed = 0
+          for (i = 1; i <= cname_count; i++) {
+            if ((cname_owner[i] in allowed) && !(cname_target[i] in allowed)) {
+              allowed[cname_target[i]] = 1
+              changed = 1
+            }
+          }
+        }
+        for (i = 1; i <= cname_count; i++) {
+          if (!(cname_owner[i] in allowed)) exit 1
+        }
+        for (i = 1; i <= ptr_count; i++) {
+          if (!(ptr_owner[i] in allowed)) exit 1
+          print ptr_host[i]
+        }
+      }
+    ' "$record_file" > "$host_file"; then
+      malformed_ptr=true
+    fi
+  fi
+  rm -f "$record_file"
   if [ "$malformed_ptr" = true ]; then
     rm -f "$host_file"
     jq -n --arg ip "$ip" '{source:"ptr",status:"unknown",ip:$ip,hostnames:[],forward_confirmed:false,error:"malformed PTR answer record"}'
@@ -2270,11 +2630,7 @@ EOF
   mv "$host_file.unique" "$host_file"
   if [ ! -s "$host_file" ]; then
     rm -f "$host_file"
-    if [ "$raw_ptr_count" -gt 0 ] 2>/dev/null; then
-      jq -n --arg ip "$ip" '{source:"ptr",status:"unknown",ip:$ip,hostnames:[],forward_confirmed:false,error:"malformed PTR answer"}'
-    else
-      jq -n --arg ip "$ip" '{source:"ptr",status:"none",ip:$ip,hostnames:[],forward_confirmed:false}'
-    fi
+    jq -n --arg ip "$ip" '{source:"ptr",status:"none",ip:$ip,hostnames:[],forward_confirmed:false}'
     return 0
   fi
 
@@ -2339,7 +2695,7 @@ classify_smtp_transcript() {
           bad = 1
           next
         }
-        if (code == "421" || code == "554") {
+        if (code == "421" || code == "450" || code == "451" || code == "550" || code == "554") {
           if (separator == "-") {
             rejection_code = code
             next
@@ -2403,7 +2759,7 @@ classify_smtp_transcript() {
   fi
   if [ "$transcript_state" = 'remote_rejected' ]; then
     result_status='remote_rejected'
-    reason='test server returned a complete SMTP 421 or 554 rejection'
+    reason='test server returned a complete SMTP rejection (421/450/451/550/554)'
   elif [ "$transcript_state" = 'complete' ] && [ "$exit_status" -eq 0 ]; then
     result_status='available'
     reason='completed ordered banner, EHLO, and QUIT handshake'
@@ -2421,16 +2777,34 @@ classify_smtp_transcript() {
     '{source:$source,host:$host,port:$port,status:$status,reason:$reason,exit_status:$exit_status}'
 }
 
+smtp_timeout_command() {
+  if command -v timeout >/dev/null 2>&1; then
+    printf 'timeout\n'
+  elif command -v gtimeout >/dev/null 2>&1; then
+    printf 'gtimeout\n'
+  else
+    return 1
+  fi
+}
+
 smtp_optional_support_available() {
-  command -v timeout >/dev/null 2>&1 && command -v bash >/dev/null 2>&1
+  smtp_timeout_command >/dev/null 2>&1 && command -v bash >/dev/null 2>&1
 }
 
 run_smtp25_handshake() {
-  local transcript_file stderr_file smtp_program
+  local transcript_file stderr_file timeout_cmd smtp_ipv4 smtp_program
   transcript_file=$1
   stderr_file=$2
+  timeout_cmd=$(smtp_timeout_command) || return 127
+  smtp_ipv4=$(dig +time="$DNS_WAIT_TIMEOUT" +tries="$DNS_TRIES" +short A smtp.freesmtpservers.com 2>/dev/null | head -n 1)
+  is_ipv4 "${smtp_ipv4:-}" || smtp_ipv4=''
   smtp_program='transcript_file=$1
-exec 3<>/dev/tcp/smtp.freesmtpservers.com/25 || exit 70
+smtp_ipv4=$2
+if [ -n "$smtp_ipv4" ]; then
+  exec 3<>"/dev/tcp/$smtp_ipv4/25" || exit 70
+else
+  exec 3<>/dev/tcp/smtp.freesmtpservers.com/25 || exit 70
+fi
 carriage_return=$(printf "\r")
 banner_complete=false
 rejection_code=
@@ -2439,8 +2813,8 @@ while IFS= read -r -t 12 line <&3; do
   printf "%s\n" "$line" >> "$transcript_file"
   if [ -n "$rejection_code" ]; then
     case "$rejection_code:$line" in
-      421:421-*|554:554-*) continue ;;
-      421:421\ *|554:554\ *) exit 72 ;;
+      421:421-*|450:450-*|451:451-*|550:550-*|554:554-*) continue ;;
+      421:421\ *|450:450\ *|451:451\ *|550:550\ *|554:554\ *) exit 72 ;;
       *) exit 73 ;;
     esac
   fi
@@ -2449,6 +2823,12 @@ while IFS= read -r -t 12 line <&3; do
     220\ *) banner_complete=true; break ;;
     421-*) rejection_code=421; continue ;;
     421\ *) exit 72 ;;
+    450-*) rejection_code=450; continue ;;
+    450\ *) exit 72 ;;
+    451-*) rejection_code=451; continue ;;
+    451\ *) exit 72 ;;
+    550-*) rejection_code=550; continue ;;
+    550\ *) exit 72 ;;
     554-*) rejection_code=554; continue ;;
     554\ *) exit 72 ;;
     *) exit 73 ;;
@@ -2463,8 +2843,8 @@ while IFS= read -r -t 8 line <&3; do
   printf "%s\n" "$line" >> "$transcript_file"
   if [ -n "$rejection_code" ]; then
     case "$rejection_code:$line" in
-      421:421-*|554:554-*) continue ;;
-      421:421\ *|554:554\ *) exit 72 ;;
+      421:421-*|450:450-*|451:451-*|550:550-*|554:554-*) continue ;;
+      421:421\ *|450:450\ *|451:451\ *|550:550\ *|554:554\ *) exit 72 ;;
       *) exit 75 ;;
     esac
   fi
@@ -2473,6 +2853,12 @@ while IFS= read -r -t 8 line <&3; do
     250\ *) ehlo_complete=true; break ;;
     421-*) rejection_code=421; continue ;;
     421\ *) exit 72 ;;
+    450-*) rejection_code=450; continue ;;
+    450\ *) exit 72 ;;
+    451-*) rejection_code=451; continue ;;
+    451\ *) exit 72 ;;
+    550-*) rejection_code=550; continue ;;
+    550\ *) exit 72 ;;
     554-*) rejection_code=554; continue ;;
     554\ *) exit 72 ;;
     *) exit 75 ;;
@@ -2487,8 +2873,8 @@ while IFS= read -r -t 5 line <&3; do
   printf "%s\n" "$line" >> "$transcript_file"
   if [ -n "$rejection_code" ]; then
     case "$rejection_code:$line" in
-      421:421-*|554:554-*) continue ;;
-      421:421\ *|554:554\ *) exit 72 ;;
+      421:421-*|450:450-*|451:451-*|550:550-*|554:554-*) continue ;;
+      421:421\ *|450:450\ *|451:451\ *|550:550\ *|554:554\ *) exit 72 ;;
       *) exit 79 ;;
     esac
   fi
@@ -2497,6 +2883,12 @@ while IFS= read -r -t 5 line <&3; do
     221\ *) quit_complete=true; break ;;
     421-*) rejection_code=421; continue ;;
     421\ *) exit 72 ;;
+    450-*) rejection_code=450; continue ;;
+    450\ *) exit 72 ;;
+    451-*) rejection_code=451; continue ;;
+    451\ *) exit 72 ;;
+    550-*) rejection_code=550; continue ;;
+    550\ *) exit 72 ;;
     554-*) rejection_code=554; continue ;;
     554\ *) exit 72 ;;
     *) exit 79 ;;
@@ -2504,7 +2896,7 @@ while IFS= read -r -t 5 line <&3; do
 done
 [ "$quit_complete" = true ] || exit 78
 exit 0'
-  timeout 20 bash -c "$smtp_program" bash "$transcript_file" 2> "$stderr_file"
+  "$timeout_cmd" 20 bash -c "$smtp_program" bash "$transcript_file" "$smtp_ipv4" 2> "$stderr_file"
 }
 
 check_smtp25() {
@@ -2547,10 +2939,15 @@ assess_ownership_consistency() {
       end;
     def source_asn($status; $value):
       if $status == "ok" then ($value | asn_set) else [] end;
+    def concrete_country($status; $value):
+      if $status == "ok" and ($value | type) == "string" and ($value | length) > 0 then
+        ($value | ascii_upcase) as $cc |
+        if ($cc == "EU" or $cc == "AP" or $cc == "ZZ") then empty else $cc end
+      else empty end;
 
     [
       source_asn(.ipwho.status?; .ipwho.asn?),
-      source_asn(.ripe.status?; .ripe.asn?),
+      source_asn(.ripe.status?; (if ((.ripe.asns | type) == "array") and ((.ripe.asns | length) > 0) then .ripe.asns else .ripe.asn? end)),
       source_asn(.cymru.status?; (if ((.cymru.asns | type) == "array") and ((.cymru.asns | length) > 0) then .cymru.asns else .cymru.asn? end)),
       source_asn(.proxycheck.status?; .proxycheck.network.asn?)
     ] as $sets |
@@ -2559,17 +2956,29 @@ assess_ownership_consistency() {
      else reduce ($present[1:] | .[]) as $set ($present[0]; . - (. - $set))
      end) as $intersection |
     ([$present[][]] | unique) as $asns |
+    [
+      concrete_country(.ipwho.status?; .ipwho.country_code?),
+      concrete_country(.proxycheck.status?; .proxycheck.location.country_code?)
+    ] as $geo_list |
+    ($geo_list | unique) as $geo_countries |
+    [
+      concrete_country(.rdap.status?; .rdap.country?)
+    ] as $rdap_countries |
     ([
-      (if .ipwho.status? == "ok" then .ipwho.country_code? else empty end),
-      (if .rdap.status? == "ok" then .rdap.country? else empty end),
-      (if .proxycheck.status? == "ok" then .proxycheck.location.country_code? else empty end)
-    ] | map(select(. != null and . != "") | ascii_upcase) | unique) as $countries |
+      concrete_country(.rdap.status?; .rdap.country?),
+      concrete_country(.cymru.status?; .cymru.country?)
+    ] | unique) as $registration_countries |
+    (if ($geo_list | length) >= 2 then $geo_countries
+     else (($geo_countries + $rdap_countries) | unique)
+     end) as $countries |
     {
       asns:$asns,
       agreed_asns:(if ($present | length) <= 1 or ($intersection | length) > 0 then $intersection else [] end),
       countries:$countries,
+      geo_countries:$geo_countries,
+      registration_countries:$registration_countries,
       asn_consistent:(($present | length) <= 1 or ($intersection | length) > 0),
-      country_consistent:($countries|length <= 1)
+      country_consistent:($countries | length <= 1)
     }'
 }
 
@@ -2684,6 +3093,8 @@ build_summary() {
      ($compromised_valid and $detections.compromised == true)) as $proxy_poor_flag_positive |
     (($vpn_valid and $detections.vpn == true) or
      ($proxy_valid and $detections.proxy == true) or
+     ($proxy_tor_valid and $detections.tor == true) or
+     ($compromised_valid and $detections.compromised == true) or
      ($anonymous_valid and $detections.anonymous == true)) as $proxy_average_flag_positive |
     ($official_tor_positive or ($dnsbl_coverage_valid and $dnsbl_value >= 3)) as $independent_corroboration |
     ($proxy_poor_flag_positive and
@@ -2695,6 +3106,17 @@ build_summary() {
      $proxy_valid and $vpn_valid and $proxy_tor_valid and $compromised_valid and
      $anonymous_valid and $risk_valid and $confidence_valid and
      $asn_consistency_valid and $country_consistency_valid) as $scoring_complete |
+    ([
+      if ($proxycheck.status == "limited") then "proxycheck.io 触发限流"
+      elif ($proxy_valid and $vpn_valid and $proxy_tor_valid and $compromised_valid and $anonymous_valid and $risk_valid and $confidence_valid | not) then "proxycheck.io 不可用或字段无效"
+      else empty end,
+      if ($official_tor_valid | not) then "Tor Project 列表不可用" else empty end,
+      if ($dnsbl_coverage_valid | not) then "DNSBL 数据不完整" else empty end,
+      if ($asn_consistency_valid and $country_consistency_valid | not) then "归属一致性数据无效" else empty end
+    ]) as $missing_sources |
+    (if ($missing_sources | length) > 0 then
+       $invalid_reason + "（" + ($missing_sources | join("，")) + "）"
+     else $invalid_reason end) as $incomplete_reason |
     ([$limitation] +
      (if $dnsbl_coverage_valid and $dnsbl_score.unknown_count > 0 then
         [(($dnsbl_score.unknown_count | tostring) + " 个 DNSBL 数据集状态未知，未按 clean 处理")]
@@ -2711,11 +3133,12 @@ build_summary() {
     else
       ([
         if $dnsbl_coverage_valid and $dnsbl_value >= 1 and $dnsbl_value <= 4 then ("DNSBL 风险分数为 " + ($dnsbl_value | tostring)) else empty end,
-        if $proxy_average_flag_positive then "proxycheck 检出 VPN、代理或匿名网络信号，但缺少强佐证" else empty end,
+        if $dnsbl_coverage_valid and $dnsbl_score.unknown_count >= 4 then ("过半 DNSBL 数据集状态未知（" + ($dnsbl_score.unknown_count | tostring) + "/8），无法确认低风险") else empty end,
+        if $proxy_average_flag_positive then "proxycheck 检出 VPN、代理、Tor、受控或匿名网络信号，但缺少强佐证" else empty end,
         if $risk_valid and $detections.risk >= 51 then ("proxycheck 风险分数为 " + ($detections.risk | tostring)) else empty end,
         if $asn_consistency_valid and ($consistency.asn_consistent | not) then "ASN 归属来源存在冲突" else empty end,
         if $country_consistency_valid and ($consistency.country_consistent | not) then "国家或地区归属来源存在冲突" else empty end,
-        if ($scoring_complete | not) then $invalid_reason else empty end
+        if ($scoring_complete | not) then $incomplete_reason else empty end
       ]) as $average_reasons |
       if ($average_reasons | length) > 0 then
         {grade:$average_grade,label:$average_label,reasons:$average_reasons,limitations:$limitations}
@@ -2780,27 +3203,50 @@ render_json() {
 }
 
 render_text() {
-  local report_file heading_color summary_color reset_color
+  local report_file heading_color good_color average_color poor_color reset_color use_color
   report_file=${1:-}
   [ -n "$report_file" ] && json_file_is_single_object "$report_file" || return 1
 
   heading_color=''
-  summary_color=''
+  good_color=''
+  average_color=''
+  poor_color=''
   reset_color=''
-  if [ "${OUTPUT_MODE:-text}" != 'json' ] && [ "${COLOR_MODE:-auto}" = 'auto' ] && [ -t 1 ]; then
+  use_color=0
+  if [ "${OUTPUT_MODE:-text}" != 'json' ]; then
+    if [ "${COLOR_MODE:-auto}" = 'always' ]; then
+      use_color=1
+    elif [ "${COLOR_MODE:-auto}" = 'auto' ] && [ -t 1 ]; then
+      use_color=1
+    fi
+  fi
+  if [ "$use_color" -eq 1 ]; then
     heading_color=$(printf '\033[1;36m')
-    summary_color=$(printf '\033[1;32m')
+    good_color=$(printf '\033[1;32m')
+    average_color=$(printf '\033[1;33m')
+    poor_color=$(printf '\033[1;31m')
     reset_color=$(printf '\033[0m')
   fi
 
   jq -r \
     --arg heading_color "$heading_color" \
-    --arg summary_color "$summary_color" \
+    --arg good_color "$good_color" \
+    --arg average_color "$average_color" \
+    --arg poor_color "$poor_color" \
     --arg reset_color "$reset_color" '
     def object_or_empty($value): if ($value | type) == "object" then $value else {} end;
+    def clean_text:
+      tostring |
+      gsub("\\x1b\\[[0-9;?]*[ -/]*[@-~]"; "") |
+      gsub("\\x1b\\][^\\x07\\x1b]*(\\x07|\\x1b\\\\)"; "") |
+      gsub("[\\x00-\\x1f\\x7f]"; " ") |
+      gsub("  +"; " ") |
+      gsub("^ +| +$"; "");
     def scalar_text($value):
       if $value == null then "未知"
-      elif ($value | type) == "string" then (if $value == "" then "未知" else $value end)
+      elif ($value | type) == "string" then
+        ($value | clean_text) as $cleaned |
+        if $cleaned == "" then "未知" else $cleaned end
       elif (($value | type) == "number" or ($value | type) == "boolean") then ($value | tostring)
       else "未知"
       end;
@@ -2833,20 +3279,22 @@ render_text() {
       else "未检测"
       end;
     def string_array($value):
-      if ($value | type) == "array" then [$value[] | select(type == "string" and length > 0)] else [] end;
+      if ($value | type) == "array" then [$value[] | select(type == "string") | clean_text | select(length > 0)] else [] end;
     def source_ok($value):
       ($value | type) == "object" and $value.status == "ok";
     def display_text($value):
       if $value == null then empty
       elif ($value | type) == "number" then ($value | tostring)
-      elif ($value | type) == "string" then (if $value == "" then empty else $value end)
+      elif ($value | type) == "string" then
+        ($value | clean_text) as $cleaned |
+        if $cleaned == "" then empty else $cleaned end
       else empty end;
     def asn_display($value):
       if $value == null then empty
       elif ($value | type) == "array" then
         ([ $value[] | asn_display(.) ] | unique | join(" "))
       else
-        ($value | tostring | sub("^AS"; "") | gsub("[[:space:]]+"; " ")) as $text |
+        ($value | clean_text | sub("^AS"; "") | gsub("[[:space:]]+"; " ")) as $text |
         if $text == "" then empty else $text end
       end;
     def field_line($label; $pairs):
@@ -2882,15 +3330,19 @@ render_text() {
     object_or_empty($report.streaming) as $streaming |
     object_or_empty($report.ai) as $ai |
     object_or_empty($report.summary) as $summary |
+    (if $summary.grade == "good" then $good_color
+     elif $summary.grade == "average" then $average_color
+     elif $summary.grade == "poor" then $poor_color
+     else $heading_color end) as $summary_color |
     string_array($dnsbl_score.reasons) as $dnsbl_reasons |
     string_array($summary.reasons) as $summary_reasons |
     string_array($summary.limitations) as $summary_limitations |
     (if ($consistency.asn_consistent == true) and (($consistency.agreed_asns | type) == "array") and (($consistency.agreed_asns | length) > 0) then
-      "  ASN：" + ($consistency.agreed_asns | map(tostring) | join(" "))
+      "  ASN：" + ($consistency.agreed_asns | map(clean_text) | join(" "))
      else
       field_line("ASN"; [
         (if source_ok($ipwho) then {source:"ipwho.is", value:(asn_display($ipwho.asn) // empty)} else empty end),
-        (if source_ok($ripe) then {source:"ripestat", value:(asn_display($ripe.asn) // empty)} else empty end),
+        (if source_ok($ripe) then {source:"ripestat", value:(asn_display(if (($ripe.asns | type) == "array") and (($ripe.asns | length) > 0) then $ripe.asns else $ripe.asn end) // empty)} else empty end),
         (if source_ok($cymru) then {source:"team_cymru", value:(asn_display(if (($cymru.asns | type) == "array") and (($cymru.asns | length) > 0) then $cymru.asns else $cymru.asn end) // empty)} else empty end),
         (if source_ok($proxycheck) then {source:"proxycheck.io", value:(asn_display($proxy_network.asn) // empty)} else empty end)
       ])
@@ -2905,14 +3357,25 @@ render_text() {
       (if source_ok($rdap) then {source:"rdap", value:(display_text($rdap.registrant) // display_text($rdap.network_name) // empty)} else empty end),
       (if source_ok($proxycheck) then {source:"proxycheck.io", value:(display_text($proxy_network.organisation) // display_text($proxy_network.provider) // empty)} else empty end)
     ]) as $org_line |
-    (if ($consistency.country_consistent == true) and source_ok($ipwho) and ($ipwho.country | type) == "string" and ($ipwho.country | length) > 0 then
-      "  国家：" + $ipwho.country + (if ($ipwho.country_code | type) == "string" and ($ipwho.country_code | length) > 0 then "（" + ($ipwho.country_code | ascii_upcase) + "）" else "" end)
+    (if ($consistency.country_consistent == true) then
+      if source_ok($ipwho) and (display_text($ipwho.country) // "") != "" then
+        "  国家：" + (display_text($ipwho.country)) + (if (display_text($ipwho.country_code) // "") != "" then "（" + (display_text($ipwho.country_code) | ascii_upcase) + "）" else "" end)
+      elif source_ok($proxycheck) and (display_text($proxy_location.country_name) // "") != "" then
+        "  国家：" + (display_text($proxy_location.country_name)) + (if (display_text($proxy_location.country_code) // "") != "" then "（" + (display_text($proxy_location.country_code) | ascii_upcase) + "）" else "" end)
+      elif (($consistency.countries | type) == "array") and (($consistency.countries | length) == 1) then
+        "  国家：" + ($consistency.countries[0] | clean_text | ascii_upcase)
+      else
+        field_line("国家"; [
+          (if source_ok($ipwho) then {source:"ipwho.is", value:(((display_text($ipwho.country_code) // display_text($ipwho.country) // "") | ascii_upcase) | if . == "" then empty else . end)} else empty end),
+          (if source_ok($rdap) then {source:"rdap", value:(((display_text($rdap.country) // "") | ascii_upcase) | if . == "" then empty else . end)} else empty end),
+          (if source_ok($proxycheck) then {source:"proxycheck.io", value:(((display_text($proxy_location.country_code) // "") | ascii_upcase) | if . == "" then empty else . end)} else empty end)
+        ])
+      end
      else
       field_line("国家"; [
-        (if source_ok($ipwho) then {source:"ipwho.is", value:((($ipwho.country_code // $ipwho.country // "") | tostring | ascii_upcase) | if . == "" then empty else . end)} else empty end),
-        (if source_ok($cymru) then {source:"team_cymru", value:((($cymru.country // "") | tostring | ascii_upcase) | if . == "" then empty else . end)} else empty end),
-        (if source_ok($rdap) then {source:"rdap", value:((($rdap.country // "") | tostring | ascii_upcase) | if . == "" then empty else . end)} else empty end),
-        (if source_ok($proxycheck) then {source:"proxycheck.io", value:((($proxy_location.country_code // "") | tostring | ascii_upcase) | if . == "" then empty else . end)} else empty end)
+        (if source_ok($ipwho) then {source:"ipwho.is", value:(((display_text($ipwho.country_code) // display_text($ipwho.country) // "") | ascii_upcase) | if . == "" then empty else . end)} else empty end),
+        (if source_ok($proxycheck) then {source:"proxycheck.io", value:(((display_text($proxy_location.country_code) // "") | ascii_upcase) | if . == "" then empty else . end)} else empty end),
+        (if source_ok($rdap) then {source:"rdap", value:(((display_text($rdap.country) // "") | ascii_upcase) | if . == "" then empty else . end)} else empty end)
       ])
      end) as $country_line |
     ([
@@ -3271,13 +3734,22 @@ run_collector_job_gated() {
 }
 
 wait_for_collector_pid() {
-  local child_pid wait_status signal_retry_without_live
+  local child_pid wait_status signal_retry_without_live timeout_signalled
   child_pid=$1
   signal_retry_without_live=0
+  timeout_signalled=0
   while :; do
+    if run_timed_out && [ "$timeout_signalled" -eq 0 ]; then
+      timeout_signalled=1
+      terminate_process_tree "$child_pid"
+    fi
     wait "$child_pid"
     wait_status=$?
     if cancellation_requested; then
+      if run_timed_out && [ "$timeout_signalled" -eq 0 ]; then
+        timeout_signalled=1
+        terminate_process_tree "$child_pid"
+      fi
       case "$wait_status" in
         129|130|143)
           if kill -0 "$child_pid" 2>/dev/null; then
@@ -3432,61 +3904,56 @@ normalize_ipv6_discovery() {
 }
 
 emit_fatal_error() {
-  local error_code error_message fatal_json
+  local error_code error_message safe_version fatal_json
+  safe_version=${SCRIPT_VERSION:-0.1.0}
+  case "$safe_version" in
+    ''|*[!A-Za-z0-9._+-]*) safe_version='0.1.0' ;;
+  esac
   case "${1:-}" in
     dependency_failure)
       error_code='dependency_failure'
       error_message='依赖检查失败'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"dependency_failure","message":"依赖检查失败"}}'
       ;;
     runtime_init_failure)
       error_code='runtime_init_failure'
       error_message='运行环境初始化失败'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"runtime_init_failure","message":"运行环境初始化失败"}}'
       ;;
     no_public_ipv4)
       error_code='no_public_ipv4'
       error_message='无法取得有效公网 IPv4'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"no_public_ipv4","message":"无法取得有效公网 IPv4"}}'
       ;;
     scheduler_failure)
       error_code='scheduler_failure'
       error_message='并发采集调度失败'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"scheduler_failure","message":"并发采集调度失败"}}'
       ;;
     result_validation_failure)
       error_code='result_validation_failure'
       error_message='采集结果验证失败'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"result_validation_failure","message":"采集结果验证失败"}}'
       ;;
     aggregate_failure)
       error_code='aggregate_failure'
       error_message='综合结果组装失败'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"aggregate_failure","message":"综合结果组装失败"}}'
       ;;
     report_assembly_failure)
       error_code='report_assembly_failure'
       error_message='最终报告组装失败'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"report_assembly_failure","message":"最终报告组装失败"}}'
       ;;
     report_write_failure)
       error_code='report_write_failure'
       error_message='最终报告写入失败'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"report_write_failure","message":"最终报告写入失败"}}'
       ;;
     renderer_failure)
       error_code='renderer_failure'
       error_message='最终报告渲染失败'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"renderer_failure","message":"最终报告渲染失败"}}'
       ;;
     run_timeout)
       error_code='run_timeout'
       error_message='整体运行超时'
-      fatal_json='{"meta":{"version":"0.1.0"},"error":{"code":"run_timeout","message":"整体运行超时"}}'
       ;;
     *) return 2 ;;
   esac
   [ -n "$error_code" ] || return 2
+  fatal_json="{\"meta\":{\"version\":\"$safe_version\"},\"error\":{\"code\":\"$error_code\",\"message\":\"$error_message\"}}"
   if [ "${OUTPUT_MODE:-text}" = 'json' ]; then
     printf '%s\n' "$fatal_json"
   fi
@@ -3689,9 +4156,14 @@ main() {
     return "$MAIN_INTERRUPT_STATUS"
   fi
 
+  local effective_color_mode
+  effective_color_mode=${COLOR_MODE:-auto}
+  if [ "$OUTPUT_MODE" != 'json' ] && [ "$effective_color_mode" = 'auto' ] && [ -t 1 ]; then
+    effective_color_mode='always'
+  fi
   case "$OUTPUT_MODE" in
     json) rendered_output=$(render_json "$report_file"); renderer_status=$? ;;
-    *) rendered_output=$(render_text "$report_file"); renderer_status=$? ;;
+    *) rendered_output=$(COLOR_MODE=$effective_color_mode render_text "$report_file"); renderer_status=$? ;;
   esac
   if main_interrupt_return; then
     return "$MAIN_INTERRUPT_STATUS"
